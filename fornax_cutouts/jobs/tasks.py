@@ -1191,9 +1191,16 @@ def execute_cutout(
                 error_message=str(e),
             )
 
-        logger.info(
+        # For failures, log as a warning with the exception details and extra context. Use event = cutout_failed.
+        logger.warning(
             f"Job {job_id} cutout failed (source file could not be resolved): mission='{mission}' source='{source_file}'",
-            extra={"event": "cutout_failed"} | cutout_kwargs_dumped,
+            extra={
+                "event": "cutout_failed",
+                "error": e.__repr__(),
+                "error_type": type(e).__name__,
+            }
+            | cutout_kwargs_dumped,
+            exc_info=True,
         )
     except Exception as e:  # noqa: BLE001, record any failure
         if is_async:
@@ -1206,7 +1213,12 @@ def execute_cutout(
 
         logger.warning(
             f"Job {job_id} cutout failed: {e!r}",
-            extra={"event": "cutout_failed"} | cutout_kwargs_dumped,
+            extra={
+                "event": "cutout_failed",
+                "error": e.__repr__(),
+                "error_type": type(e).__name__,
+            }
+            | cutout_kwargs_dumped,
             exc_info=True,
         )
 
