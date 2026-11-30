@@ -505,8 +505,9 @@ def write_results(self: Task, job_id: str, batch_num: int):
         total_completed = completed_tasks + failed_tasks + skipped_tasks
         job_in_flight = executing_tasks > 0 or queued_tasks > 0
         job_complete = (
-            expected_total > 0 and total_completed == expected_total and pending_tasks == 0 and not job_in_flight
+            expected_total > 0 and total_completed == expected_total and pending_tasks <= 0 and not job_in_flight
         )
+
         next_batch = -1
 
         if job_complete:
@@ -522,7 +523,7 @@ def write_results(self: Task, job_id: str, batch_num: int):
                 task_id=BATCH_CUTOUTS_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=next_batch),
             )
 
-        elif not job_in_flight:
+        if not job_complete and (not job_in_flight or next_batch <= 0):
             r.fail_job("No next batch and job not complete, unexpected state", ErrorType.FATAL)
             logger.warning(
                 f"Job {job_id} write results {batch_num}: no next batch and job not complete",
@@ -534,6 +535,7 @@ def write_results(self: Task, job_id: str, batch_num: int):
                     "job_status": job_status,
                 },
             )
+            return
 
         update_job_time = time.perf_counter()
 
@@ -546,10 +548,8 @@ def write_results(self: Task, job_id: str, batch_num: int):
         log_message = f"Job {job_id} write results {batch_num}: {len(cutout_results)} cutout(s) succeeded, {failed_in_batch} missing/null."
         if job_complete:
             log_message += " Job complete."
-        elif next_batch > 0:
-            log_message += f" {pending_tasks} pending task(s), queuing next batch {next_batch}."
         else:
-            log_message += f" {pending_tasks} pending task(s), {executing_tasks} executing, {queued_tasks} queued."
+            log_message += f" {pending_tasks} pending task(s), queuing next batch {next_batch}."
 
         logger.info(
             log_message,
