@@ -1051,28 +1051,30 @@ class SyncRedisCutoutJob:
             remaining = pipe.execute()[0]
         return int(remaining) if remaining else 0
 
-    def skip_task(self, batch_num: int, increment_id: int) -> int | None:
+    def skip_task(self, batch_num: int, increment_id: int) -> int:
         """
         Record a skipped task (no data) and update batch/job counters.
 
-        A duplicate record for the same increment id leaves the counters unchanged.
+        A duplicate record for the same increment id leaves the counters unchanged and
+        returns the current outstanding count.
 
         Args:
             batch_num (int): Batch identifier within this job.
             increment_id (int): Task index within the batch.
 
         Returns:
-            int | None: Remaining outstanding count, or None when this task was already recorded.
+            int: Remaining outstanding count for the batch.
         """
         if not self.__claim_task_result(batch_num, increment_id, "null"):
-            return None
+            return self.get_batch_outstanding(batch_num)
         return self.__finish_task(batch_num, ("incr", self.__keys.skipped_task_count))
 
-    def fail_task(self, batch_num: int, increment_id: int, task_kwargs: dict, error_message: str) -> int | None:
+    def fail_task(self, batch_num: int, increment_id: int, task_kwargs: dict, error_message: str) -> int:
         """
         Record a failed task, append it to the failed-tasks list, and update counters.
 
-        A duplicate record for the same increment id leaves the counters and the failed list unchanged.
+        A duplicate record for the same increment id leaves the counters and the failed list
+        unchanged and returns the current outstanding count.
 
         Args:
             batch_num (int): Batch identifier within this job.
@@ -1082,11 +1084,12 @@ class SyncRedisCutoutJob:
             error_message (str): Failure reason to persist with the descriptor.
 
         Returns:
-            int | None: Remaining outstanding count, or None when this task was already recorded.
+            int: Remaining outstanding count for the batch.
         """
-        task_kwargs["error_message"] = error_message
         if not self.__claim_task_result(batch_num, increment_id, "null"):
-            return None
+            return self.get_batch_outstanding(batch_num)
+
+        task_kwargs["error_message"] = error_message
         with self.__redis_client.pipeline() as pipe:
             pipe.decr(self.__keys.batch_outstanding(batch_num))
             pipe.decr(self.__keys.executing_task_count)
@@ -1095,11 +1098,12 @@ class SyncRedisCutoutJob:
             remaining = pipe.execute()[0]
         return int(remaining) if remaining else 0
 
-    def complete_task(self, batch_num: int, increment_id: int, result_json: str | None) -> int | None:
+    def complete_task(self, batch_num: int, increment_id: int, result_json: str | None) -> int:
         """
         Record a completed task result and update batch/job counters.
 
-        A duplicate record for the same increment id leaves the counters unchanged.
+        A duplicate record for the same increment id leaves the counters unchanged and
+        returns the current outstanding count.
 
         Args:
             batch_num (int): Batch identifier within this job.
@@ -1107,11 +1111,11 @@ class SyncRedisCutoutJob:
             result_json (str | None): Serialized cutout result JSON.
 
         Returns:
-            int | None: Remaining outstanding count, or None when this task was already recorded.
+            int: Remaining outstanding count for the batch.
         """
         payload = result_json if result_json is not None else "null"
         if not self.__claim_task_result(batch_num, increment_id, payload):
-            return None
+            return self.get_batch_outstanding(batch_num)
         return self.__finish_task(batch_num, ("incr", self.__keys.completed_task_count))
 
     # Job operations
