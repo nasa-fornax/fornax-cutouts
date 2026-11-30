@@ -33,7 +33,7 @@ from fornax_cutouts.utils.exceptions import (
     SourceFileResolutionException,
 )
 from fornax_cutouts.utils.target_resolver import resolve_positions
-from fornax_cutouts.utils.units import SizeSpec
+from fornax_cutouts.utils.units import SizeSpec, size_spec_to_pixels
 
 STRETCH = "linear"  # TODO: Revert back to "asinh" after the scaling parameter is exposed in astrocut
 MINMAX_PERCENT: list[float] = [0.3, 99.7]
@@ -43,6 +43,8 @@ BATCH_CUTOUTS_TASK_ID_TEMPLATE = "batch_cutouts-{job_id}-{batch_num}"
 WRITE_RESULTS_TASK_ID_TEMPLATE = "write_results-{job_id}-{batch_num}"
 BATCH_WATCHDOG_TASK_ID_TEMPLATE = "batch_watchdog-{job_id}-{batch_num}"
 EXECUTE_CUTOUT_TASK_ID_TEMPLATE = "execute_cutout-{job_id}-{batch_num}-{increment_id}"
+CUTOUTS_QUEUE = "cutouts"
+HIGH_MEM_QUEUE = "high_mem"
 
 FITS_SUFFIXES = (".fit", ".fits", ".fts", ".fits.gz", ".fits.fz")
 ASDF_SUFFIXES = (".asdf",)
@@ -58,6 +60,41 @@ async def enqueue_task(task: Task | Callable[..., Any], **options: Any) -> Any:
 
     # @celery_app.task decorator returns a Task at runtime; type checkers see a function
     return await asyncio.to_thread(cast(Task, task).apply_async, **options)
+
+
+def _plate_scale_arcsec(mission: str) -> float | None:
+    if mission in _PLACEHOLDER_MISSIONS:
+        return None
+    try:
+        return cutout_registry.get_mission(mission).metadata.pixel_size
+    except ValueError:
+        return None
+
+
+def longest_side_px(size: SizeSpec | dict, mission: str = "", source_file: str = "") -> int:
+    """Longest cutout side in pixels.
+
+    Pixel sizes are used as given. Angular sizes are converted with the mission plate scale.
+    Returns 0 when an angular size has no plate scale to convert with.
+    """
+    spec = size if isinstance(size, SizeSpec) else SizeSpec.model_validate(size)
+    if spec.units == "px":
+        return round(max(spec.x, spec.y))
+
+    resolved = mission if mission not in _PLACEHOLDER_MISSIONS else ""
+    if not resolved and source_file:
+        resolved = cutout_registry.infer_mission(source_file) or ""
+    plate_scale = _plate_scale_arcsec(resolved)
+    if plate_scale is None or plate_scale <= 0:
+        return 0
+    return max(size_spec_to_pixels(spec, plate_scale))
+
+
+def cutout_queue_for_size(size: SizeSpec | dict, mission: str = "", source_file: str = "") -> str:
+    """Route a cutout to high_mem when its longest side reaches the large-cutout setting."""
+    if longest_side_px(size, mission, source_file) >= CONFIG.worker.large_cutout_size:
+        return HIGH_MEM_QUEUE
+    return CUTOUTS_QUEUE
 
 
 def _resolve_mission(source_file: str, mission: str = "", default: str = "sync") -> str:
@@ -329,8 +366,16 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
         task_id=BATCH_WATCHDOG_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=batch_num),
     )
 
+    large_cutouts = 0
     for increment_id, desc in enumerate(batch_tasks):
         target = TargetPosition(ra=desc["target"][0], dec=desc["target"][1])
+        queue = cutout_queue_for_size(
+            desc["size"],
+            mission=desc.get("mission", ""),
+            source_file=desc.get("source_file", ""),
+        )
+        if queue == HIGH_MEM_QUEUE:
+            large_cutouts += 1
         execute_cutout.apply_async(
             kwargs={
                 "job_id": desc["job_id"],
@@ -349,13 +394,14 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
             task_id=EXECUTE_CUTOUT_TASK_ID_TEMPLATE.format(
                 job_id=job_id, batch_num=batch_num, increment_id=increment_id
             ),
+            queue=queue,
             priority=2,
         )
 
     dispatch_time = time.perf_counter()
 
     logger.info(
-        f"Job {job_id} batch {batch_num}: dispatched {len(batch_tasks)} cutout(s)",
+        f"Job {job_id} batch {batch_num}: dispatched {len(batch_tasks)} cutout(s), {large_cutouts} on {HIGH_MEM_QUEUE}",
         extra={
             "event": "batch_dispatched",
             "job_id": job_id,
@@ -364,6 +410,8 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
             "pool_size": pool_size,
             "batch_size": batch_size,
             "num_cutouts": len(batch_tasks),
+            "large_cutouts": large_cutouts,
+            "large_cutout_size": CONFIG.worker.large_cutout_size,
             "total_s": round(dispatch_time - start_time, 4),
         },
     )
@@ -485,7 +533,9 @@ def write_results(self: Task, job_id: str, batch_num: int):
 
         total_completed = completed_tasks + failed_tasks + skipped_tasks
         job_in_flight = executing_tasks > 0 or queued_tasks > 0
-        job_complete = total_completed == expected_total and pending_tasks == 0 and not job_in_flight
+        job_complete = (
+            expected_total > 0 and total_completed == expected_total and pending_tasks == 0 and not job_in_flight
+        )
         next_batch = -1
 
         if job_complete:
@@ -525,8 +575,10 @@ def write_results(self: Task, job_id: str, batch_num: int):
         log_message = f"Job {job_id} write results {batch_num}: {len(cutout_results)} cutout(s) succeeded, {failed_in_batch} missing/null."
         if job_complete:
             log_message += " Job complete."
-        else:
+        elif next_batch > 0:
             log_message += f" {pending_tasks} pending task(s), queuing next batch {next_batch}."
+        else:
+            log_message += f" {pending_tasks} pending task(s), {executing_tasks} executing, {queued_tasks} queued."
 
         logger.info(
             log_message,
@@ -1100,7 +1152,7 @@ def execute_color_preview(
     pydantic=True,
     queue="cutouts",
 )
-def execute_cutout(
+def execute_cutout(  # noqa: C901
     self: Task,
     job_id: str,
     source_file: str,
@@ -1153,6 +1205,19 @@ def execute_cutout(
 
     if is_async:
         r = SyncRedisCutoutJob(redis_client=redis_client_factory(), job_id=job_id)
+        if r.batch_result_hexists(batch_num, increment_id):
+            logger.info(
+                f"Job {job_id} cutout already recorded, skipping redelivery: "
+                f"batch={batch_num} increment={increment_id}",
+                extra={
+                    "event": "cutout_redelivery_skipped",
+                    "job_id": job_id,
+                    "owner_id": owner_id,
+                    "batch_num": batch_num,
+                    "increment_id": increment_id,
+                },
+            )
+            return None
         r.start_task(batch_num, increment_id)
 
     cutout_kwargs = {
