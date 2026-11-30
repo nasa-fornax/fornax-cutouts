@@ -120,7 +120,10 @@ def api(
 )
 @click.option(
     "--pool",
-    type=click.STRING,
+    type=click.Choice(
+        ["prefork", "gevent", "eventlet", "solo", "threads", "custom"],
+        case_sensitive=False,
+    ),
     default="prefork",
     show_default=True,
     help="Celery concurrency model (default: prefork).",

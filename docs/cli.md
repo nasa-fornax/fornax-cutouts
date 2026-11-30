@@ -71,13 +71,14 @@ The worker connects to Redis (configured via `CUTOUTS__REDIS__*`) and begins con
 
 ### Options
 
-| Option                                                | Default                    | Description                                                                                                                |
-| ----------------------------------------------------- | -------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `-n, --name TEXT`                                     | —                          | Unique hostname for this worker instance (e.g. `worker1@hostname`). Useful when running multiple workers on the same host. |
-| `--autoscale MAX,MIN`                                 | —                          | Enable Celery autoscaling. Provide as `MAX,MIN` (e.g. `8,2` to scale between 2 and 8 processes).                           |
-| `-c, --concurrency INTEGER`                           | —                          | Number of concurrent worker processes or threads. Defaults to the number of CPUs when not set.                             |
-| `-Q, --queues TEXT`                                   | `cutouts,high_mem`         | Comma-separated list of queues to consume from.                                                                            |
-| `--log-level [CRITICAL\|ERROR\|WARNING\|INFO\|DEBUG]` | from `CUTOUTS__LOG__LEVEL` | Celery log verbosity.                                                                                                      |
+| Option                                                      | Default                    | Description                                                                                                                |
+| ----------------------------------------------------------- | -------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `-n, --name TEXT`                                           | —                          | Unique hostname for this worker instance (e.g. `worker1@hostname`). Useful when running multiple workers on the same host. |
+| `--autoscale MAX,MIN`                                       | —                          | Enable Celery autoscaling. Provide as `MAX,MIN` (e.g. `8,2` to scale between 2 and 8 processes).                           |
+| `-c, --concurrency INTEGER`                                 | —                          | Number of concurrent worker processes or threads. Defaults to the number of CPUs when not set.                             |
+| `-Q, --queues TEXT`                                         | `cutouts,high_mem`         | Comma-separated list of queues to consume from.                                                                            |
+| `--log-level [CRITICAL\|ERROR\|WARNING\|INFO\|DEBUG]`       | from `CUTOUTS__LOG__LEVEL` | Celery log verbosity.                                                                                                      |
+| `--pool [prefork\|gevent\|eventlet\|solo\|threads\|custom]` | `prefork`                  | Celery concurrency model. Use `solo` or `threads` for local development if `prefork` causes errors.                       |
 
 ### Queues
 
