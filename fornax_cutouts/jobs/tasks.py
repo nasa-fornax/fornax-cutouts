@@ -62,38 +62,15 @@ async def enqueue_task(task: Task | Callable[..., Any], **options: Any) -> Any:
     return await asyncio.to_thread(cast(Task, task).apply_async, **options)
 
 
-def _plate_scale_arcsec(mission: str) -> float | None:
-    if mission in _PLACEHOLDER_MISSIONS:
-        return None
-    try:
-        return cutout_registry.get_mission(mission).metadata.pixel_size
-    except ValueError:
-        return None
-
-
-def longest_side_px(size: SizeSpec | dict, mission: str = "", source_file: str = "") -> int:
-    """Longest cutout side in pixels.
-
-    Pixel sizes are used as given. Angular sizes are converted with the mission plate scale.
-    Returns 0 when an angular size has no plate scale to convert with.
-    """
-    spec = size if isinstance(size, SizeSpec) else SizeSpec.model_validate(size)
-    if spec.units == "px":
-        return round(max(spec.x, spec.y))
-
-    resolved = mission if mission not in _PLACEHOLDER_MISSIONS else ""
-    if not resolved and source_file:
-        resolved = cutout_registry.infer_mission(source_file) or ""
-    plate_scale = _plate_scale_arcsec(resolved)
-    if plate_scale is None or plate_scale <= 0:
-        return 0
-    return max(size_spec_to_pixels(spec, plate_scale))
-
-
-def cutout_queue_for_size(size: SizeSpec | dict, mission: str = "", source_file: str = "") -> str:
+def cutout_queue_for_size(size: SizeSpec, mission: str | None) -> str:
     """Route a cutout to high_mem when its longest side reaches the large-cutout setting."""
-    if longest_side_px(size, mission, source_file) >= CONFIG.worker.large_cutout_size:
+    if mission is None or mission in _PLACEHOLDER_MISSIONS:
+        return CUTOUTS_QUEUE
+
+    size_px = size_spec_to_pixels(size, cutout_registry.get_mission(mission).metadata.pixel_size)
+    if max(size_px) >= CONFIG.worker.large_cutout_size:
         return HIGH_MEM_QUEUE
+
     return CUTOUTS_QUEUE
 
 
@@ -370,9 +347,8 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
     for increment_id, desc in enumerate(batch_tasks):
         target = TargetPosition(ra=desc["target"][0], dec=desc["target"][1])
         queue = cutout_queue_for_size(
-            desc["size"],
+            SizeSpec.model_validate(desc["size"]),
             mission=desc.get("mission", ""),
-            source_file=desc.get("source_file", ""),
         )
         if queue == HIGH_MEM_QUEUE:
             large_cutouts += 1
