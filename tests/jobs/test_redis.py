@@ -216,3 +216,50 @@ class TestSyncRedisCutoutJobTaskOperations:
         failed = json.loads(sync_redis.lrange(keys.failed_tasks, 0, -1)[0])
         assert failed["source_file"] == "a.fits"
         assert failed["error_message"] == "cutout failed"
+
+    def test_start_task_redelivery_does_not_move_counters(self, sync_redis, job_id):
+        job = _prepare_batch(sync_redis, job_id, 1)
+        keys = RedisKeys(job_id)
+
+        assert job.start_task(1, 0) is True
+        assert job.start_task(1, 0) is False
+
+        assert int(sync_redis.get(keys.queued_task_count)) == 0
+        assert int(sync_redis.get(keys.executing_task_count)) == 1
+
+    def test_complete_task_redelivery_does_not_move_counters(self, sync_redis, job_id):
+        job = _prepare_batch(sync_redis, job_id, 2)
+        keys = RedisKeys(job_id)
+        job.start_task(1, 0)
+
+        assert job.complete_task(1, 0, '{"mission": "ps1"}') == 1
+        assert job.complete_task(1, 0, '{"mission": "ps1"}') == 1
+
+        assert int(sync_redis.get(keys.executing_task_count)) == 0
+        assert int(sync_redis.get(keys.completed_task_count)) == 1
+        assert job.get_batch_outstanding(1) == 1
+
+    def test_skip_task_redelivery_does_not_move_counters(self, sync_redis, job_id):
+        job = _prepare_batch(sync_redis, job_id, 2)
+        keys = RedisKeys(job_id)
+        job.start_task(1, 0)
+
+        assert job.skip_task(1, 0) == 1
+        assert job.skip_task(1, 0) == 1
+
+        assert int(sync_redis.get(keys.skipped_task_count)) == 1
+        assert int(sync_redis.get(keys.executing_task_count)) == 0
+        assert job.get_batch_outstanding(1) == 1
+
+    def test_fail_task_redelivery_does_not_append_again(self, sync_redis, job_id):
+        job = _prepare_batch(sync_redis, job_id, 2)
+        keys = RedisKeys(job_id)
+        job.start_task(1, 0)
+        task_kwargs = descriptor(job_id, "a.fits")
+
+        assert job.fail_task(1, 0, task_kwargs, "cutout failed") == 1
+        assert job.fail_task(1, 0, task_kwargs, "cutout failed") == 1
+
+        assert sync_redis.llen(keys.failed_tasks) == 1
+        assert int(sync_redis.get(keys.executing_task_count)) == 0
+        assert job.get_batch_outstanding(1) == 1

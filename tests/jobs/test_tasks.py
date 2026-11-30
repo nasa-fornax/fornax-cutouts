@@ -3,11 +3,34 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import pytest
 
 from fornax_cutouts.jobs.redis import TOTAL_PENDING_TASKS_KEY, RedisKeys, SyncRedisCutoutJob
-from fornax_cutouts.jobs.tasks import batch_watchdog
+from fornax_cutouts.jobs.tasks import (
+    HIGH_MEM_QUEUE,
+    batch_cutouts,
+    batch_watchdog,
+    cutout_queue_for_size,
+    write_results,
+)
+from fornax_cutouts.sources import cutout_registry
+from fornax_cutouts.utils.units import SizeSpec
 from tests.jobs.helpers import descriptor
+
+
+@pytest.fixture
+def registered_ps1():
+    source = Mock()
+    source.metadata.pixel_size = 0.25
+    cutout_registry._SOURCES["ps1"] = source
+    if hasattr(cutout_registry, "_VALID_SOURCES"):
+        del cutout_registry._VALID_SOURCES
+    yield source
+    cutout_registry._SOURCES.pop("ps1", None)
+    if hasattr(cutout_registry, "_VALID_SOURCES"):
+        del cutout_registry._VALID_SOURCES
 
 
 def _store_batch_descriptors(sync_redis, job_id: str, batch_num: int, descriptors: list[dict]) -> None:
@@ -73,4 +96,74 @@ class TestBatchWatchdog:
         mock_write_results.apply_async.assert_called_once_with(
             kwargs={"job_id": job_id, "batch_num": 1},
             task_id=f"write_results-{job_id}-1",
+        )
+
+
+class TestCutoutQueueForSize:
+    def test_pixel_threshold_uses_longest_side(self, registered_ps1):
+        small = SizeSpec(x=100, y=100, units="px")
+        wide = SizeSpec(x=2000, y=10, units="px")
+        assert cutout_queue_for_size(small, mission="ps1") == "cutouts"
+        assert cutout_queue_for_size(wide, mission="ps1") == HIGH_MEM_QUEUE
+
+    @patch("fornax_cutouts.jobs.tasks.cutout_registry.get_mission")
+    def test_angular_size_uses_mission_plate_scale(self, mock_get_mission):
+        mock_get_mission.return_value.metadata.pixel_size = 0.25
+        # 600 arcsec / 0.25 arcsec/px = 2400 px
+        size = SizeSpec(x=600, y=600, units="s")
+        assert cutout_queue_for_size(size, mission="ps1") == HIGH_MEM_QUEUE
+
+    def test_angular_size_without_plate_scale_stays_on_cutouts(self):
+        size = SizeSpec(x=10, y=10, units="s")
+        assert cutout_queue_for_size(size, mission="sync") == "cutouts"
+
+
+@patch("fornax_cutouts.jobs.tasks.execute_cutout.apply_async")
+@patch("fornax_cutouts.jobs.tasks.batch_watchdog.apply_async")
+@patch("fornax_cutouts.jobs.tasks.get_pool_size_for_queue", return_value=1)
+@patch("fornax_cutouts.jobs.tasks.redis_client_factory")
+class TestBatchCutoutRouting:
+    def test_large_cutouts_go_to_high_mem(
+        self,
+        mock_redis_factory,
+        _pool_size,
+        _watchdog,
+        mock_execute,
+        sync_redis,
+        job_id,
+        registered_ps1,
+    ):
+        mock_redis_factory.return_value = sync_redis
+        small = descriptor(job_id, "small.fits")
+        small["mission"] = "ps1"
+        small["output_dir"] = "/tmp/small"
+        large = descriptor(job_id, "large.fits")
+        large["mission"] = "ps1"
+        large["output_dir"] = "/tmp/large"
+        large["size"] = {"x": 5570, "y": 5570, "units": "px"}
+        SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id).push_pending_tasks([small, large])
+
+        batch_cutouts.run(job_id=job_id, batch_num=1)
+
+        queues = [call.kwargs["queue"] for call in mock_execute.call_args_list]
+        assert queues == ["cutouts", HIGH_MEM_QUEUE]
+
+
+@patch("fornax_cutouts.jobs.tasks.batch_cutouts.apply_async")
+@patch("fornax_cutouts.jobs.tasks.redis_client_factory")
+class TestWriteResultsCompletion:
+    def test_queues_next_batch_only_when_pending_remain(self, mock_redis_factory, mock_batch, sync_redis, job_id):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        sync_redis.set(keys.total_task_count, 2)
+        sync_redis.set(keys.completed_task_count, 1)
+        sync_redis.set(keys.current_batch_num, 1)
+        sync_redis.rpush(keys.pending_tasks, json.dumps(descriptor(job_id, "b.fits")))
+        sync_redis.hset(keys.batch_results(1), "0", "null")
+
+        write_results.run(job_id=job_id, batch_num=1)
+
+        mock_batch.assert_called_once_with(
+            kwargs={"job_id": job_id, "batch_num": 2},
+            task_id=f"batch_cutouts-{job_id}-2",
         )

@@ -11,12 +11,12 @@ When a client `POST`s to `/async`, the API creates a UWS job in Redis and immedi
 
 ## Tasks and queues
 
-| Task             | Celery queue | Role                                                                                                                                                                                                                                  |
-| ---------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schedule_job`   | `high_mem`   | Load job parameters from Redis, validate mission params, resolve sky positions to source files, push one **descriptor** per cutout into a Redis pending list, set UWS phase to `EXECUTING`, then start the first `batch_cutouts` run. |
-| `batch_cutouts`  | `high_mem`   | Pop up to one batch of descriptors (size scales with `cutouts` worker pool and `batch_size_per_worker`), build a **chord** of `execute_cutout` signatures, and attach `write_results` as the chord callback.                          |
-| `execute_cutout` | `cutouts`    | Run `generate_cutout` (astrocut + upload to storage), update Redis counters, return a `CutoutResponse` (or `None` on failure).                                                                                                        |
-| `write_results`  | `high_mem`   | Receive the chord result list, append successful cutouts to Parquet via `CutoutResults`, then either mark the job **completed** or enqueue the next `batch_cutouts` if descriptors remain.                                            |
+| Task             | Celery queue            | Role                                                                                                                                                                                                                                      |
+| ---------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schedule_job`   | `high_mem`              | Load job parameters from Redis, validate mission params, resolve sky positions to source files, push one **descriptor** per cutout into a Redis pending list, set UWS phase to `EXECUTING`, then start the first `batch_cutouts` run.     |
+| `batch_cutouts`  | `high_mem`              | Pop up to one batch of descriptors (size scales with `cutouts` worker pool and `batch_size_per_worker`), build a **chord** of `execute_cutout` signatures, and attach `write_results` as the chord callback.                              |
+| `execute_cutout` | `cutouts` or `high_mem` | Run `generate_cutout` (astrocut + upload to storage), update Redis counters, return a `CutoutResponse` (or `None` on failure). Cutouts whose longest side is at least `CUTOUTS__WORKER__LARGE_CUTOUT_SIZE` pixels are sent to `high_mem`. |
+| `write_results`  | `high_mem`              | Receive the chord result list, append successful cutouts to Parquet via `CutoutResults`, then either mark the job **completed** or enqueue the next `batch_cutouts` if descriptors remain.                                                |
 
 ---
 
@@ -84,6 +84,7 @@ flowchart LR
 ## Related configuration
 
 - **Batch sizing**: `batch_cutouts` uses `get_pool_size_for_queue("cutouts")` and `CONFIG.worker.batch_size_per_worker` to size each batch.
+- **Large cutouts**: `batch_cutouts` sends each `execute_cutout` whose longest side is at least `CUTOUTS__WORKER__LARGE_CUTOUT_SIZE` (default 2000 px) to the `high_mem` queue. Smaller cutouts stay on `cutouts`.
 - **Batch watchdog**: After each batch chord is queued, `batch_watchdog` is scheduled with an ETA of `CUTOUTS__WORKER__BATCH_WATCHDOG_TIMEOUT_MINUTES` (default `45`) to recover incomplete batches.
 - **Queues**: Deployments typically run workers subscribed to both `high_mem` and `cutouts` (or route them as needed) so orchestration and CPU/I/O cutouts can scale independently.
 
