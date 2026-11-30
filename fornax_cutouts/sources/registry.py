@@ -52,7 +52,7 @@ class CutoutRegistry:
             mission (str): The name of the mission to get the source for.
 
         Returns:
-            _MissionSourceT: The mission source for the given mission name.
+            AbstractMissionSource: The mission source for the given mission name.
         """
         try:
             return self._SOURCES[mission]

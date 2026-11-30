@@ -343,15 +343,12 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
         task_id=BATCH_WATCHDOG_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=batch_num),
     )
 
-    large_cutouts = 0
     for increment_id, desc in enumerate(batch_tasks):
         target = TargetPosition(ra=desc["target"][0], dec=desc["target"][1])
         queue = cutout_queue_for_size(
             SizeSpec.model_validate(desc["size"]),
             mission=desc.get("mission", ""),
         )
-        if queue == HIGH_MEM_QUEUE:
-            large_cutouts += 1
         execute_cutout.apply_async(
             kwargs={
                 "job_id": desc["job_id"],
@@ -377,7 +374,7 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
     dispatch_time = time.perf_counter()
 
     logger.info(
-        f"Job {job_id} batch {batch_num}: dispatched {len(batch_tasks)} cutout(s), {large_cutouts} on {HIGH_MEM_QUEUE}",
+        f"Job {job_id} batch {batch_num}: dispatched {len(batch_tasks)} cutout(s)",
         extra={
             "event": "batch_dispatched",
             "job_id": job_id,
@@ -386,8 +383,6 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
             "pool_size": pool_size,
             "batch_size": batch_size,
             "num_cutouts": len(batch_tasks),
-            "large_cutouts": large_cutouts,
-            "large_cutout_size": CONFIG.worker.large_cutout_size,
             "total_s": round(dispatch_time - start_time, 4),
         },
     )
