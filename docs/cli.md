@@ -84,10 +84,10 @@ The worker connects to Redis (configured via `CUTOUTS__REDIS__*`) and begins con
 
 The service uses two queues by default:
 
-| Queue      | Purpose                                                                                                                                |
-| ---------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `cutouts`  | Individual cutout execution tasks (`execute_cutout`). These are CPU/memory-intensive.                                                  |
-| `high_mem` | Job orchestration tasks (`schedule_job`, `batch_cutouts`, `write_results`). These require more memory for file I/O and Parquet writes. |
+| Queue      | Purpose                                                                                                                                                      |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cutouts`  | Individual cutout execution tasks (`execute_cutout`). These are CPU/memory-intensive.                                                                        |
+| `high_mem` | Job orchestration (`schedule_job`, `batch_cutouts`, `write_results`) and cutouts whose longest side is at least `CUTOUTS__WORKER__LARGE_CUTOUT_SIZE` pixels. |
 
 You can run separate worker pools for each queue to control resource allocation:
 
