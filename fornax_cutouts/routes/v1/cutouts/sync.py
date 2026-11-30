@@ -211,7 +211,7 @@ class CutoutsSyncHandler:
             task_id=f"sync-single-{job_id}-{task_uid}",
             priority=0,
             expires=CONFIG.redis.timeout,
-            queue=cutout_queue_for_size(size_spec, source_file=filename),
+            queue=cutout_queue_for_size(size_spec, cutout_registry.infer_mission(filename)),
         )
         ret = await _wait_for_result(async_result, timeout=CONFIG.redis.timeout)
         if ret is None:
