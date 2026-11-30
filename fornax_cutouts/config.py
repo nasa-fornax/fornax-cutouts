@@ -44,6 +44,7 @@ class WorkerConfig(BaseModel):
     prefetch_multiplier: int = 1
     max_tasks_per_child: int = 50
     batch_watchdog_timeout_minutes: int = 45
+    large_cutout_size: int = Field(default=2000, ge=1)
 
 
 class StorageConfig(BaseModel):
