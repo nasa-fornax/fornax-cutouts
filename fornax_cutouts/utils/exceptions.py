@@ -39,3 +39,23 @@ class NoTasksRemainingInJobError(Exception):
     def __init__(self, job_id: str):
         self.job_id = job_id
         super().__init__(f"No cutout tasks remaining in {job_id}")
+
+
+class UnsupportedParameterError(ValueError):
+    """A mission source cannot serve a request parameter or parameter value.
+
+    The API returns it as a 400 response. The async worker fails the job with the message as its
+    error summary.
+    """
+
+    def __init__(self, parameter: str, reason: str = "", mission: str = ""):
+        self.parameter = parameter
+        self.reason = reason
+        self.mission = mission
+
+        message = f"Parameter {parameter!r} is not supported"
+        if mission:
+            message = f"{message} by mission {mission!r}"
+        if reason:
+            message = f"{message}: {reason}"
+        super().__init__(message)

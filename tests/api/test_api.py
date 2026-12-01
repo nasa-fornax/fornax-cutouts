@@ -25,7 +25,7 @@ from fornax_cutouts.models.base import TargetPosition
 from fornax_cutouts.models.cutouts import CutoutResponse, FilenameLookupResponse, FilenameWithMetadata
 from fornax_cutouts.models.metadata import FilenameRequest, MultiMissionCutoutRequest
 from fornax_cutouts.routes.v1.cutouts.async_uws import _owner_id_from_principal
-from fornax_cutouts.sources import AbstractMissionSource, MissionMetadata, cutout_registry
+from fornax_cutouts.sources import AbstractMissionSource, MissionMetadata, UnsupportedParameterError, cutout_registry
 
 _SYNC_RA = 188.27856215089
 _SYNC_DEC = 82.56394517878
@@ -565,6 +565,28 @@ class TestMetadata:
         assert response.status_code == 200
         call = cutout_registry.get_mission("fake_source").count_calls[-1]
         assert call["position"] == [TargetPosition(10.0, 20.0), TargetPosition(30.0, 40.0)]
+
+    @pytest.mark.parametrize(
+        ("method", "url", "form"),
+        [
+            ("get_filenames", "/api/v0/filenames", _MIXED_COUNT_FORM),
+            ("get_filenames", "/api/v0/filenames/fake_source", {"position": ["10.0, 20.0"], "filter": "z"}),
+            ("get_count", "/api/v0/filenames/count", _MIXED_COUNT_FORM),
+            ("get_count", "/api/v0/filenames/fake_source/count", {"position": ["10.0, 20.0"], "filter": "z"}),
+        ],
+    )
+    def test_unsupported_parameter_returns_400(self, api, monkeypatch, method, url, form):
+        def raise_unsupported(*args, **kwargs):
+            raise UnsupportedParameterError("filter", reason="'z' is not available", mission="fake_source")
+
+        monkeypatch.setattr(api.source, method, raise_unsupported)
+
+        response = api.client.post(url, data=form)
+
+        assert response.status_code == 400
+        assert response.json() == {
+            "detail": "Parameter 'filter' is not supported by mission 'fake_source': 'z' is not available"
+        }
 
 
 class TestRequestFormats:
