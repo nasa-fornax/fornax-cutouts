@@ -1177,7 +1177,7 @@ def execute_color_preview(
     pydantic=True,
     queue="cutouts",
 )
-def execute_cutout(  # noqa: C901
+def execute_cutout(
     self: Task,
     job_id: str,
     source_file: str,
