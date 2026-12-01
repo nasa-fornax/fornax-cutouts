@@ -49,8 +49,9 @@ conf_update = {
     "task_acks_late": True,
     "task_reject_on_worker_lost": True,
     "worker_prefetch_multiplier": CONFIG.worker.prefetch_multiplier,
-    "worker_max_tasks_per_child": CONFIG.worker.max_tasks_per_child,
 }
+if CONFIG.worker.max_tasks_per_child is not None:
+    conf_update["worker_max_tasks_per_child"] = CONFIG.worker.max_tasks_per_child
 
 if CONFIG.redis.use_ssl:
     conf_update["broker_use_ssl"] = {"ssl_cert_reqs": ssl.CERT_NONE}
