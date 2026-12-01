@@ -23,4 +23,4 @@ jobs:
         run: uv sync --frozen
 
       - name: Run pre-commit
-        run: uv run pre-commit run --all-files
+        run: uv run pre-commit run --all-files --show-diff-on-failure
