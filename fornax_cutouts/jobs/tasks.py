@@ -1,5 +1,4 @@
 import asyncio
-import gc
 import time
 from abc import abstractmethod
 from collections import defaultdict
@@ -217,7 +216,6 @@ def schedule_job(
         )
         r.start_job()
         r.complete_job()
-        gc.collect()  # force garbage collection to free up memory
         logger.info(
             f"Job {job_id} completed immediately: no matching source files found",
             extra={
