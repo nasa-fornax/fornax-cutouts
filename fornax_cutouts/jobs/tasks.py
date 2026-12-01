@@ -494,13 +494,13 @@ def write_results(self: Task, job_id: str, batch_num: int):
         write_results_time = time.perf_counter()
 
         job_status = r.get_job_result_status()
+        pending_tasks = job_status["pending_jobs"]
+        queued_tasks = job_status["queued_jobs"]
+        executing_tasks = job_status["executing_jobs"]
+        skipped_tasks = job_status["skipped_jobs"]
         completed_tasks = job_status["completed_jobs"]
         failed_tasks = job_status["failed_jobs"]
-        skipped_tasks = job_status["skipped_jobs"]
-        pending_tasks = job_status["pending_jobs"]
         expected_total = job_status["total_jobs"]
-        executing_tasks = job_status["executing_jobs"]
-        queued_tasks = job_status["queued_jobs"]
 
         total_completed = completed_tasks + failed_tasks + skipped_tasks
         job_in_flight = executing_tasks > 0 or queued_tasks > 0
@@ -522,10 +522,21 @@ def write_results(self: Task, job_id: str, batch_num: int):
                 },
                 task_id=BATCH_CUTOUTS_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=next_batch),
             )
+            logger.info(
+                f"Job {job_id} write results {batch_num}: {pending_tasks} pending task(s), queuing next batch {next_batch}.",
+                extra={
+                    "event": "next_batch_scheduled",
+                    "job_id": job_id,
+                    "owner_id": owner_id,
+                    "batch_num": batch_num,
+                    "next_batch": next_batch,
+                    "pending_tasks": pending_tasks,
+                },
+            )
 
-        if not job_complete and (not job_in_flight or next_batch <= 0):
+        else:
             r.fail_job("No next batch and job not complete, unexpected state", ErrorType.FATAL)
-            logger.warning(
+            logger.error(
                 f"Job {job_id} write results {batch_num}: no next batch and job not complete",
                 extra={
                     "event": "next_batch_not_scheduled",
@@ -548,13 +559,11 @@ def write_results(self: Task, job_id: str, batch_num: int):
         log_message = f"Job {job_id} write results {batch_num}: {len(cutout_results)} cutout(s) succeeded, {failed_in_batch} missing/null."
         if job_complete:
             log_message += " Job complete."
-        else:
-            log_message += f" {pending_tasks} pending task(s), queuing next batch {next_batch}."
 
         logger.info(
             log_message,
             extra={
-                "event": "batch_results_written",
+                "event": "job_complete" if job_complete else "batch_results_written",
                 "job_id": job_id,
                 "owner_id": owner_id,
                 "batch_num": batch_num,
