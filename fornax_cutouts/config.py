@@ -42,26 +42,13 @@ class WorkerConfig(BaseModel):
     redis_prefix: str | None = None
     batch_size_per_worker: int = 5
     prefetch_multiplier: int = 1
-    # None disables the Celery recycle. 0 from the environment means the same thing.
     max_tasks_per_child: int | None = 50
     batch_watchdog_timeout_minutes: int = 45
     large_cutout_size: int = Field(default=2000, ge=1)
 
-    @field_validator("max_tasks_per_child", mode="before")
-    @classmethod
-    def _unlimited_max_tasks(cls, value: object) -> int | None:
-        if value is None:
-            return None
-        if isinstance(value, str):
-            value = value.strip()
-            if value == "":
-                return None
-        if isinstance(value, bool) or not isinstance(value, (int, str)):
-            raise TypeError("max_tasks_per_child must be an integer")
-        numeric = int(value)
-        if numeric <= 0:
-            return None
-        return numeric
+    @field_validator("max_tasks_per_child", mode="after")
+    def _unlimited_max_tasks(self, value: int | None) -> int | None:
+        return None if value is None or value <= 0 else value
 
 
 class StorageConfig(BaseModel):
