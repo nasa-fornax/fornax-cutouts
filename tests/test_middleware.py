@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from starlette.requests import Request
 
-from fornax_cutouts.utils.middleware import client_ip_from_request
+from fornax_cutouts.utils.middleware import client_ip_from_request, request_log_context
 
 LOAD_BALANCER_IP = "10.146.26.7"
 CLIENT_IP = "1.2.3.4"
@@ -68,3 +68,41 @@ def test_xff_shorter_than_trusted_proxies_falls_back_to_peer():
 def test_one_trusted_proxy_real_ip_when_xff_absent():
     request = _request(headers={"x-real-ip": REAL_IP})
     assert client_ip_from_request(request) == REAL_IP
+
+
+def _request_with_body(body: bytes, content_type: str) -> Request:
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if sent:
+            return {"type": "http.disconnect"}
+        sent = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/v1/cutouts",
+        "raw_path": b"/api/v1/cutouts",
+        "query_string": b"",
+        "headers": [(b"content-type", content_type.encode())],
+        "client": (CLIENT_IP, 12345),
+        "server": ("127.0.0.1", 80),
+    }
+    return Request(scope, receive)
+
+
+async def test_request_log_context_non_utf8_json_body():
+    request = _request_with_body(b"\xa1not-json", "application/json")
+    ctx = await request_log_context(request)
+    assert ctx["body_params"] == {"_invalid_json": True}
+
+
+async def test_request_log_context_invalid_json_body():
+    request = _request_with_body(b"{not json", "application/json")
+    ctx = await request_log_context(request)
+    assert ctx["body_params"] == {"_invalid_json": True}

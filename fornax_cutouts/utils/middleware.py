@@ -91,7 +91,7 @@ async def request_log_context(request: Request) -> dict[str, Any]:
                     body_params = {str(k): _json_safe(v) for k, v in parsed.items()}
                 else:
                     body_params = {"_json": _json_safe(parsed)}
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 body_params = {"_invalid_json": True}
         elif media_type == "application/x-www-form-urlencoded":
             pairs = parse_qs(body.decode(errors="replace"), keep_blank_values=True)
