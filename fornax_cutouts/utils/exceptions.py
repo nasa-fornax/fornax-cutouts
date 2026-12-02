@@ -59,3 +59,12 @@ class UnsupportedParameterError(ValueError):
         if reason:
             message = f"{message}: {reason}"
         super().__init__(message)
+
+
+class SourceFileResolutionException(Exception):
+    """Exception raised when a source file cannot be resolved."""
+
+    def __init__(self, source_file: str, message: str = ""):
+        self.source_file = source_file
+        self.message = message or f"Source file {source_file} could not be resolved"
+        super().__init__(self.message)
