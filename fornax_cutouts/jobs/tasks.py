@@ -31,6 +31,7 @@ from fornax_cutouts.utils.exceptions import (
     CutoutLimitExceededError,
     NoTasksRemainingInJobError,
     SourceFileResolutionException,
+    UnsupportedParameterError,
 )
 from fornax_cutouts.utils.target_resolver import resolve_positions
 from fornax_cutouts.utils.units import SizeSpec
@@ -163,10 +164,33 @@ def schedule_job(
     for positions in r.scan_job_positions():
         resolved_positions, _ = resolve_positions(positions)
 
-        target_fnames = cutout_registry.get_target_filenames(
-            position=resolved_positions,
-            mission_params=valid_mission_params,
-        )
+        try:
+            target_fnames = cutout_registry.get_target_filenames(
+                position=resolved_positions,
+                mission_params=valid_mission_params,
+            )
+        except UnsupportedParameterError as exc:
+            limiter.reconcile(
+                identity=cutout_limit_identity,
+                job_id=job_id,
+                actual=0,
+                cutout_limit=cutout_limit_max,
+                window_seconds=cutout_limit_window_seconds,
+            )
+            # Count already-pushed tasks so fail_job's decrement of the global metric balances.
+            r.increment_total_pending_tasks(total_jobs)
+            r.fail_job(str(exc), ErrorType.FATAL)
+            logger.warning(
+                f"Job {job_id} failed: {exc}",
+                extra={
+                    "event": "job_failed_unsupported_parameter",
+                    "job_id": job_id,
+                    "owner_id": owner_id,
+                    "parameter": exc.parameter,
+                    "mission": exc.mission,
+                },
+            )
+            return
 
         descriptors = []
         for target_fname in target_fnames:
