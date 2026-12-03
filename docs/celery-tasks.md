@@ -15,7 +15,7 @@ When a client `POST`s to `/async`, the API creates a UWS job in Redis and immedi
 | ---------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `schedule_job`   | `high_mem`   | Load job parameters from Redis, validate mission params, resolve sky positions to source files, push one **descriptor** per cutout into a Redis pending list, set UWS phase to `EXECUTING`, then start the first `batch_cutouts` run. |
 | `batch_cutouts`  | `high_mem`   | Pop up to one batch of descriptors (size scales with `cutouts` worker pool and `batch_size_per_worker`), build a **chord** of `execute_cutout` signatures, and attach `write_results` as the chord callback.                          |
-| `execute_cutout` | `cutouts`    | Run `generate_cutout` (astrocut + upload to storage), update Redis counters, return a `CutoutResponse` (or `None` on failure).                                                                                                        |
+| `execute_cutout` | `cutouts`    | Run `generate_cutout` (astrocut + upload to storage), update Redis counters, return a `CutoutResponse` (or `None` for empty cutouts or recorded async failures; sync failures re-raise). |
 | `write_results`  | `high_mem`   | Receive the chord result list, append successful cutouts to Parquet via `CutoutResults`, then either mark the job **completed** or enqueue the next `batch_cutouts` if descriptors remain.                                            |
 
 ---

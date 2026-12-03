@@ -399,6 +399,11 @@ class TestSync:
         assert response.status_code == 204
         assert response.content == b""
 
+    def test_sync_openapi_documents_204(self, api):
+        schema = api.client.get("/openapi.json").json()
+        for path in ("/api/v0/cutouts/sync/single", "/api/v0/cutouts/sync/color"):
+            assert "204" in schema["paths"][path]["get"]["responses"]
+
     def test_single_cutout_enqueues_off_loop(self, api, monkeypatch):
         recorded = _offloaded_funcs(monkeypatch)
         response = api.client.get(

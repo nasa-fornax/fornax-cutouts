@@ -106,6 +106,8 @@ class CutoutsSyncHandler:
         # Explicit response_model required because FastAPI cannot build a Pydantic field from CutoutResponse | Response;
         # Response instances (204) bypass response_model validation at runtime.
         response_model=CutoutResponse,
+        # explicitly define the 204 response to show in the openapi spec
+        responses={status.HTTP_204_NO_CONTENT: {"description": "Cutout contains no data"}},
     )
     async def get_single_cutout(
         self,
@@ -163,6 +165,8 @@ class CutoutsSyncHandler:
         # Explicit response_model required because FastAPI cannot build a Pydantic field from CutoutResponse | Response;
         # Response instances (204) bypass response_model validation at runtime.
         response_model=CutoutResponse,
+        # explicitly define the 204 response to show in the openapi spec
+        responses={status.HTTP_204_NO_CONTENT: {"description": "Cutout contains no data"}},
     )
     async def get_color_cutout(
         self,

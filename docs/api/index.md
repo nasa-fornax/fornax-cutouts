@@ -79,6 +79,8 @@ Sync endpoints execute cutouts inline and return results immediately. Suitable f
 
 If a mission can be inferred from a source file (see `source_file_patterns`), the requested size is converted to pixels using that mission's `pixel_size` and checked against its `max_cutout_size`. Requests that exceed it return `422`.
 
+If the requested region contains no data, `/sync/single` and `/sync/color` return `204 No Content`.
+
 For S3 storage backends, sync results are returned as presigned HTTPS URLs. The API signs any `s3://` paths returned by the worker. Expiration is `CUTOUTS__SYNC_TTL` seconds (default: 1 hour). When `CUTOUTS__STORAGE__RETURN_SIGNED_URLS` is `true`, workers may already return presigned URLs (see [Configuration](../configuration.md#storage-settings)).
 
 ---

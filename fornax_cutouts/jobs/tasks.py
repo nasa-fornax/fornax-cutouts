@@ -1082,17 +1082,29 @@ def execute_color_preview(
     target: TargetPosition | list[float],
     size: SizeSpec,
     output_dir: str,
-) -> CutoutResponse:
+) -> CutoutResponse | None:
     if isinstance(target, list):
         target = TargetPosition(ra=target[0], dec=target[1])
-    return generate_color_preview(
-        red=red,
-        green=green,
-        blue=blue,
-        target=target,
-        size=size,
-        output_dir=output_dir,
-    )
+    try:
+        return generate_color_preview(
+            red=red,
+            green=green,
+            blue=blue,
+            target=target,
+            size=size,
+            output_dir=output_dir,
+        )
+    except astrocut.exceptions.InvalidQueryError:
+        logger.info(
+            f"Color preview skipped (cutout has no data): red='{red}' green='{green}' blue='{blue}'",
+            extra={
+                "event": "color_preview_skipped",
+                "target": {"ra": target.ra, "dec": target.dec},
+                "size": size.model_dump(),
+                "source_files": {"red": red, "green": green, "blue": blue},
+            },
+        )
+        return None
 
 
 @celery_app.task(

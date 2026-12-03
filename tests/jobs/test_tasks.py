@@ -9,7 +9,7 @@ import astrocut.exceptions
 import pytest
 
 from fornax_cutouts.jobs.redis import TOTAL_PENDING_TASKS_KEY, RedisKeys, SyncRedisCutoutJob
-from fornax_cutouts.jobs.tasks import batch_watchdog, execute_cutout
+from fornax_cutouts.jobs.tasks import batch_watchdog, execute_color_preview, execute_cutout
 from fornax_cutouts.models.base import TargetPosition
 from fornax_cutouts.utils.exceptions import SourceFileResolutionException
 from fornax_cutouts.utils.units import SizeSpec
@@ -154,3 +154,33 @@ class TestExecuteCutoutErrorHandling:
 
         assert result is None
         mock_job.fail_task.assert_called_once()
+
+
+@patch("fornax_cutouts.jobs.tasks.generate_color_preview")
+class TestExecuteColorPreviewErrorHandling:
+    def test_invalid_query_returns_none(self, mock_generate):
+        mock_generate.side_effect = astrocut.exceptions.InvalidQueryError("Cutout contains no data")
+
+        result = execute_color_preview.run(
+            red="s3://bucket/r.fits",
+            green="s3://bucket/g.fits",
+            blue="s3://bucket/b.fits",
+            target=TargetPosition(ra=81.683, dec=-69.9597),
+            size=SizeSpec(x=240, units="px"),
+            output_dir="/tmp/out",
+        )
+
+        assert result is None
+
+    def test_unexpected_error_reraises(self, mock_generate):
+        mock_generate.side_effect = RuntimeError("boom")
+
+        with pytest.raises(RuntimeError, match="boom"):
+            execute_color_preview.run(
+                red="s3://bucket/r.fits",
+                green="s3://bucket/g.fits",
+                blue="s3://bucket/b.fits",
+                target=TargetPosition(ra=81.683, dec=-69.9597),
+                size=SizeSpec(x=240, units="px"),
+                output_dir="/tmp/out",
+            )
