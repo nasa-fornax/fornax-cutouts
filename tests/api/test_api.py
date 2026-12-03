@@ -374,6 +374,31 @@ class TestSync:
             )
         assert "celery failed" in str(exc_info.value)
 
+    def test_single_cutout_no_data_returns_204(self, api):
+        api.execute_cutout.apply_async.return_value = _celery_result(None)
+        response = api.client.get(
+            "/api/v0/cutouts/sync/single",
+            params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
+        )
+        assert response.status_code == 204
+        assert response.content == b""
+
+    def test_color_preview_no_data_returns_204(self, api):
+        api.execute_color_preview.apply_async.return_value = _celery_result(None)
+        response = api.client.get(
+            "/api/v0/cutouts/sync/color",
+            params={
+                "red": _SYNC_RED,
+                "green": _SYNC_GREEN,
+                "blue": _SYNC_BLUE,
+                "ra": _SYNC_RA,
+                "dec": _SYNC_DEC,
+                "size": _SYNC_SIZE,
+            },
+        )
+        assert response.status_code == 204
+        assert response.content == b""
+
     def test_single_cutout_enqueues_off_loop(self, api, monkeypatch):
         recorded = _offloaded_funcs(monkeypatch)
         response = api.client.get(

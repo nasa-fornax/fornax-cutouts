@@ -1202,7 +1202,10 @@ def execute_cutout(
             | cutout_kwargs_dumped,
             exc_info=True,
         )
-    except Exception as e:  # noqa: BLE001, record any failure
+        # Propagate failure to sync callers; returning None is reserved for empty cutouts (204).
+        if not is_async:
+            raise
+    except Exception as e:  # record any failure
         if is_async:
             remaining = r.fail_task(
                 batch_num=batch_num,
@@ -1221,6 +1224,8 @@ def execute_cutout(
             | cutout_kwargs_dumped,
             exc_info=True,
         )
+        if not is_async:
+            raise
 
     else:
         if is_async:

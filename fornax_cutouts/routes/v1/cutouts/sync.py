@@ -4,7 +4,7 @@ import uuid
 from typing import Annotated
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 from fastapi_utils.cbv import cbv
 from fsspec import AbstractFileSystem, filesystem
@@ -103,6 +103,9 @@ class CutoutsSyncHandler:
         "/sync/single",
         summary="Generate single FITS/JPEG cutout",
         description="Generate a FITS and optional JPEG preview cutout for a specified source at given coordinates.",
+        # Explicit response_model required because FastAPI cannot build a Pydantic field from CutoutResponse | Response;
+        # Response instances (204) bypass response_model validation at runtime.
+        response_model=CutoutResponse,
     )
     async def get_single_cutout(
         self,
@@ -116,7 +119,7 @@ class CutoutsSyncHandler:
         ] = "px",
         include_preview: Annotated[bool, Query(description="Include a JPEG preview of the cutout")] = True,
         job_id: Annotated[str, Query(description="Job ID to generate the cutout for")] = "",
-    ) -> CutoutResponse:
+    ) -> CutoutResponse | Response:
         """
         Generate a FITS and JPEG cutout for a specified source
         """
@@ -146,6 +149,8 @@ class CutoutsSyncHandler:
             priority=0,
         )
         ret = await _wait_for_result(async_result, timeout=CONFIG.redis.timeout)
+        if ret is None:
+            return Response(status_code=status.HTTP_204_NO_CONTENT)
         ret = CutoutResponse.model_validate(ret)
 
         # _public_cutout_urls() blocks via fsspec calls so run it in a thread to avoid blocking the event loop
@@ -155,6 +160,9 @@ class CutoutsSyncHandler:
         "/sync/color",
         summary="Generate color JPEG cutout",
         description="Generate a color JPEG preview by combining red, green, and blue channel cutouts.",
+        # Explicit response_model required because FastAPI cannot build a Pydantic field from CutoutResponse | Response;
+        # Response instances (204) bypass response_model validation at runtime.
+        response_model=CutoutResponse,
     )
     async def get_color_cutout(
         self,
@@ -169,7 +177,7 @@ class CutoutsSyncHandler:
             SizeUnit, Query(description="Units for size/size_y: px (default), s (arcsec), m (arcmin), d (deg)")
         ] = "px",
         job_id: Annotated[str, Query(description="Job ID to generate the cutout for")] = "",
-    ) -> CutoutResponse:
+    ) -> CutoutResponse | Response:
         """
         Generate a color JPEG preview of a cutout
         """
@@ -196,6 +204,8 @@ class CutoutsSyncHandler:
             priority=0,
         )
         ret = await _wait_for_result(async_result, timeout=CONFIG.redis.timeout)
+        if ret is None:
+            return Response(status_code=status.HTTP_204_NO_CONTENT)
         ret = CutoutResponse.model_validate(ret)
 
         # _public_cutout_urls() blocks via fsspec calls so run it in a thread to avoid blocking the event loop
