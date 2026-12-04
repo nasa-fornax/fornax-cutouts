@@ -106,8 +106,12 @@ class CutoutsSyncHandler:
         # Explicit response_model required because FastAPI cannot build a Pydantic field from CutoutResponse | Response;
         # Response instances (204) bypass response_model validation at runtime.
         response_model=CutoutResponse,
-        # explicitly define the 204 response to show in the openapi spec
-        responses={status.HTTP_204_NO_CONTENT: {"description": "Cutout contains no data"}},
+        # explicitly define non-200 responses to show in the openapi spec
+        responses={
+            status.HTTP_204_NO_CONTENT: {"description": "Cutout contains no data"},
+            status.HTTP_404_NOT_FOUND: {"description": "Source file could not be resolved"},
+            status.HTTP_504_GATEWAY_TIMEOUT: {"description": "Sync cutout task timed out"},
+        },
     )
     async def get_single_cutout(
         self,
@@ -165,8 +169,12 @@ class CutoutsSyncHandler:
         # Explicit response_model required because FastAPI cannot build a Pydantic field from CutoutResponse | Response;
         # Response instances (204) bypass response_model validation at runtime.
         response_model=CutoutResponse,
-        # explicitly define the 204 response to show in the openapi spec
-        responses={status.HTTP_204_NO_CONTENT: {"description": "Cutout contains no data"}},
+        # explicitly define non-200 responses to show in the openapi spec
+        responses={
+            status.HTTP_204_NO_CONTENT: {"description": "Cutout contains no data"},
+            status.HTTP_404_NOT_FOUND: {"description": "Source file could not be resolved"},
+            status.HTTP_504_GATEWAY_TIMEOUT: {"description": "Sync cutout task timed out"},
+        },
     )
     async def get_color_cutout(
         self,

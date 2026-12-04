@@ -1214,7 +1214,8 @@ def execute_cutout(
             | cutout_kwargs_dumped,
             exc_info=True,
         )
-        # Propagate failure to sync callers; returning None is reserved for empty cutouts (204).
+        # Only reraise for sync callers so FastAPI handlers see the exception (None is reserved for empty 204 cutouts).
+        # Async failures are already recorded in Redis via fail_task and no API caller awaits the task result.
         if not is_async:
             raise
     except Exception as e:  # record any failure

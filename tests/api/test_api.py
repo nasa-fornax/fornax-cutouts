@@ -26,6 +26,7 @@ from fornax_cutouts.models.cutouts import CutoutResponse, FilenameLookupResponse
 from fornax_cutouts.models.metadata import FilenameRequest, MultiMissionCutoutRequest
 from fornax_cutouts.routes.v1.cutouts.async_uws import _owner_id_from_principal
 from fornax_cutouts.sources import AbstractMissionSource, MissionMetadata, cutout_registry
+from fornax_cutouts.utils.exceptions import SourceFileResolutionException
 
 _SYNC_RA = 188.27856215089
 _SYNC_DEC = 82.56394517878
@@ -355,12 +356,24 @@ class TestSync:
         result = MagicMock()
         result.ready.return_value = False
         api.execute_cutout.apply_async.return_value = result
-        with pytest.raises(TimeoutError) as exc_info:
-            api.client.get(
-                "/api/v0/cutouts/sync/single",
-                params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
-            )
-        assert "did not complete" in str(exc_info.value)
+        response = api.client.get(
+            "/api/v0/cutouts/sync/single",
+            params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
+        )
+        assert response.status_code == 504
+        assert "did not complete" in response.json()["detail"]
+
+    def test_single_cutout_source_file_not_found_returns_404(self, api):
+        result = MagicMock()
+        result.ready.return_value = True
+        result.get.side_effect = SourceFileResolutionException(_SYNC_FILENAME)
+        api.execute_cutout.apply_async.return_value = result
+        response = api.client.get(
+            "/api/v0/cutouts/sync/single",
+            params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
+        )
+        assert response.status_code == 404
+        assert response.json()["detail"] == f"Source file {_SYNC_FILENAME} could not be resolved"
 
     def test_single_cutout_task_failure(self, api):
         result = MagicMock()
@@ -399,10 +412,11 @@ class TestSync:
         assert response.status_code == 204
         assert response.content == b""
 
-    def test_sync_openapi_documents_204(self, api):
+    def test_sync_openapi_documents_error_and_empty_responses(self, api):
         schema = api.client.get("/openapi.json").json()
         for path in ("/api/v0/cutouts/sync/single", "/api/v0/cutouts/sync/color"):
-            assert "204" in schema["paths"][path]["get"]["responses"]
+            responses = schema["paths"][path]["get"]["responses"]
+            assert {"204", "404", "504"}.issubset(responses)
 
     def test_single_cutout_enqueues_off_loop(self, api, monkeypatch):
         recorded = _offloaded_funcs(monkeypatch)

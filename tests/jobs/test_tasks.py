@@ -7,6 +7,8 @@ from unittest.mock import MagicMock, patch
 
 import astrocut.exceptions
 import pytest
+from celery import Celery
+from celery.backends.base import Backend
 
 from fornax_cutouts.jobs.redis import TOTAL_PENDING_TASKS_KEY, RedisKeys, SyncRedisCutoutJob
 from fornax_cutouts.jobs.tasks import batch_watchdog, execute_color_preview, execute_cutout
@@ -184,3 +186,15 @@ class TestExecuteColorPreviewErrorHandling:
                 size=SizeSpec(x=240, units="px"),
                 output_dir="/tmp/out",
             )
+
+
+def test_source_file_resolution_exception_celery_roundtrip():
+    backend = Backend(app=Celery("test"))
+    exc = SourceFileResolutionException("s3://bucket/missing.fits")
+
+    meta = backend.prepare_exception(exc)
+    reconstructed = backend.exception_to_python(meta)
+
+    assert isinstance(reconstructed, SourceFileResolutionException)
+    assert reconstructed.source_file == "s3://bucket/missing.fits"
+    assert str(reconstructed) == "Source file s3://bucket/missing.fits could not be resolved"
