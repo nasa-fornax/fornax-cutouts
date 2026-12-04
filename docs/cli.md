@@ -78,16 +78,16 @@ The worker connects to Redis (configured via `CUTOUTS__REDIS__*`) and begins con
 | `-c, --concurrency INTEGER`                                 | —                          | Number of concurrent worker processes or threads. Defaults to the number of CPUs when not set.                             |
 | `-Q, --queues TEXT`                                         | `cutouts,high_mem`         | Comma-separated list of queues to consume from.                                                                            |
 | `--log-level [CRITICAL\|ERROR\|WARNING\|INFO\|DEBUG]`       | from `CUTOUTS__LOG__LEVEL` | Celery log verbosity.                                                                                                      |
-| `--pool [prefork\|gevent\|eventlet\|solo\|threads\|custom]` | `prefork`                  | Celery concurrency model. Use `solo` or `threads` for local development if `prefork` causes errors.                       |
+| `--pool [prefork\|gevent\|eventlet\|solo\|threads\|custom]` | `prefork`                  | Celery concurrency model. Use `solo` or `threads` for local development if `prefork` causes errors.                        |
 
 ### Queues
 
 The service uses two queues by default:
 
-| Queue      | Purpose                                                                                                                                |
-| ---------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `cutouts`  | Individual cutout execution tasks (`execute_cutout`). These are CPU/memory-intensive.                                                  |
-| `high_mem` | Job orchestration tasks (`schedule_job`, `batch_cutouts`, `write_results`). These require more memory for file I/O and Parquet writes. |
+| Queue      | Purpose                                                                                                                                                                        |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cutouts`  | Individual cutout execution tasks (`execute_cutout`).                                                                                                                          |
+| `high_mem` | Job orchestration (`schedule_job`, `batch_cutouts`, `write_results`, `batch_watchdog`) and cutouts whose longest side is at least `CUTOUTS__WORKER__LARGE_CUTOUT_SIZE` pixels. |
 
 You can run separate worker pools for each queue to control resource allocation:
 

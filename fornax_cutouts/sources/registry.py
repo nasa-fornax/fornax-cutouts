@@ -44,7 +44,7 @@ class CutoutRegistry:
         """
         return self._VALID_SOURCES
 
-    def get_mission(self, mission: str) -> _MissionSourceT:
+    def get_mission(self, mission: str) -> AbstractMissionSource:
         """
         Get the mission source for a given mission name.
 
@@ -52,7 +52,7 @@ class CutoutRegistry:
             mission (str): The name of the mission to get the source for.
 
         Returns:
-            _MissionSourceT: The mission source for the given mission name.
+            AbstractMissionSource: The mission source for the given mission name.
         """
         try:
             return self._SOURCES[mission]

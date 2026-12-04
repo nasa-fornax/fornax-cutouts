@@ -1,5 +1,4 @@
 import asyncio
-import gc
 import time
 from abc import abstractmethod
 from collections import defaultdict
@@ -33,7 +32,7 @@ from fornax_cutouts.utils.exceptions import (
     SourceFileResolutionException,
 )
 from fornax_cutouts.utils.target_resolver import resolve_positions
-from fornax_cutouts.utils.units import SizeSpec
+from fornax_cutouts.utils.units import SizeSpec, size_spec_to_pixels
 
 STRETCH = "linear"  # TODO: Revert back to "asinh" after the scaling parameter is exposed in astrocut
 MINMAX_PERCENT: list[float] = [0.3, 99.7]
@@ -43,6 +42,8 @@ BATCH_CUTOUTS_TASK_ID_TEMPLATE = "batch_cutouts-{job_id}-{batch_num}"
 WRITE_RESULTS_TASK_ID_TEMPLATE = "write_results-{job_id}-{batch_num}"
 BATCH_WATCHDOG_TASK_ID_TEMPLATE = "batch_watchdog-{job_id}-{batch_num}"
 EXECUTE_CUTOUT_TASK_ID_TEMPLATE = "execute_cutout-{job_id}-{batch_num}-{increment_id}"
+CUTOUTS_QUEUE = "cutouts"
+HIGH_MEM_QUEUE = "high_mem"
 
 FITS_SUFFIXES = (".fit", ".fits", ".fts", ".fits.gz", ".fits.fz")
 ASDF_SUFFIXES = (".asdf",)
@@ -58,6 +59,19 @@ async def enqueue_task(task: Task | Callable[..., Any], **options: Any) -> Any:
 
     # @celery_app.task decorator returns a Task at runtime; type checkers see a function
     return await asyncio.to_thread(cast(Task, task).apply_async, **options)
+
+
+def cutout_queue_for_size(size: SizeSpec, mission: str | None) -> str:
+    """Route a cutout to high_mem when its longest side reaches the large-cutout setting."""
+    plate_scale_arcsec = None
+    if mission is not None and mission in cutout_registry.get_source_names():
+        plate_scale_arcsec = cutout_registry.get_mission(mission).metadata.pixel_size
+
+    size_px = size_spec_to_pixels(size, plate_scale_arcsec)
+    if max(size_px) >= CONFIG.worker.large_cutout_size:
+        return HIGH_MEM_QUEUE
+
+    return CUTOUTS_QUEUE
 
 
 def _resolve_mission(source_file: str, mission: str = "", default: str = "sync") -> str:
@@ -203,7 +217,6 @@ def schedule_job(
         )
         r.start_job()
         r.complete_job()
-        gc.collect()  # force garbage collection to free up memory
         logger.info(
             f"Job {job_id} completed immediately: no matching source files found",
             extra={
@@ -331,6 +344,10 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
 
     for increment_id, desc in enumerate(batch_tasks):
         target = TargetPosition(ra=desc["target"][0], dec=desc["target"][1])
+        queue = cutout_queue_for_size(
+            SizeSpec.model_validate(desc["size"]),
+            mission=desc.get("mission", ""),
+        )
         execute_cutout.apply_async(
             kwargs={
                 "job_id": desc["job_id"],
@@ -349,6 +366,7 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
             task_id=EXECUTE_CUTOUT_TASK_ID_TEMPLATE.format(
                 job_id=job_id, batch_num=batch_num, increment_id=increment_id
             ),
+            queue=queue,
             priority=2,
         )
 
@@ -475,17 +493,20 @@ def write_results(self: Task, job_id: str, batch_num: int):
         write_results_time = time.perf_counter()
 
         job_status = r.get_job_result_status()
+        pending_tasks = job_status["pending_jobs"]
+        queued_tasks = job_status["queued_jobs"]
+        executing_tasks = job_status["executing_jobs"]
+        skipped_tasks = job_status["skipped_jobs"]
         completed_tasks = job_status["completed_jobs"]
         failed_tasks = job_status["failed_jobs"]
-        skipped_tasks = job_status["skipped_jobs"]
-        pending_tasks = job_status["pending_jobs"]
         expected_total = job_status["total_jobs"]
-        executing_tasks = job_status["executing_jobs"]
-        queued_tasks = job_status["queued_jobs"]
 
         total_completed = completed_tasks + failed_tasks + skipped_tasks
         job_in_flight = executing_tasks > 0 or queued_tasks > 0
-        job_complete = total_completed == expected_total and pending_tasks == 0 and not job_in_flight
+        job_complete = (
+            expected_total > 0 and total_completed == expected_total and pending_tasks <= 0 and not job_in_flight
+        )
+
         next_batch = -1
 
         if job_complete:
@@ -500,10 +521,21 @@ def write_results(self: Task, job_id: str, batch_num: int):
                 },
                 task_id=BATCH_CUTOUTS_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=next_batch),
             )
+            logger.info(
+                f"Job {job_id} write results {batch_num}: {pending_tasks} pending task(s), queuing next batch {next_batch}.",
+                extra={
+                    "event": "next_batch_scheduled",
+                    "job_id": job_id,
+                    "owner_id": owner_id,
+                    "batch_num": batch_num,
+                    "next_batch": next_batch,
+                    "pending_tasks": pending_tasks,
+                },
+            )
 
         elif not job_in_flight:
             r.fail_job("No next batch and job not complete, unexpected state", ErrorType.FATAL)
-            logger.warning(
+            logger.error(
                 f"Job {job_id} write results {batch_num}: no next batch and job not complete",
                 extra={
                     "event": "next_batch_not_scheduled",
@@ -513,6 +545,7 @@ def write_results(self: Task, job_id: str, batch_num: int):
                     "job_status": job_status,
                 },
             )
+            return
 
         update_job_time = time.perf_counter()
 
@@ -525,13 +558,11 @@ def write_results(self: Task, job_id: str, batch_num: int):
         log_message = f"Job {job_id} write results {batch_num}: {len(cutout_results)} cutout(s) succeeded, {failed_in_batch} missing/null."
         if job_complete:
             log_message += " Job complete."
-        else:
-            log_message += f" {pending_tasks} pending task(s), queuing next batch {next_batch}."
 
         logger.info(
             log_message,
             extra={
-                "event": "batch_results_written",
+                "event": "job_complete" if job_complete else "batch_results_written",
                 "job_id": job_id,
                 "owner_id": owner_id,
                 "batch_num": batch_num,
@@ -1095,6 +1126,18 @@ def execute_color_preview(
     )
 
 
+def _enqueue_write_results(job_id: str, batch_num: int) -> None:
+    """Revoke the batch watchdog and enqueue the result writer for a finished batch."""
+    celery_app.control.revoke(
+        BATCH_WATCHDOG_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=batch_num),
+        terminate=False,
+    )
+    write_results.apply_async(
+        kwargs={"job_id": job_id, "batch_num": batch_num},
+        task_id=WRITE_RESULTS_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=batch_num),
+    )
+
+
 @celery_app.task(
     bind=True,
     pydantic=True,
@@ -1153,6 +1196,21 @@ def execute_cutout(
 
     if is_async:
         r = SyncRedisCutoutJob(redis_client=redis_client_factory(), job_id=job_id)
+        if r.batch_result_hexists(batch_num, increment_id):
+            logger.info(
+                f"Job {job_id} cutout already recorded, skipping redelivery: "
+                f"batch={batch_num} increment={increment_id}",
+                extra={
+                    "event": "cutout_redelivery_skipped",
+                    "job_id": job_id,
+                    "owner_id": owner_id,
+                    "batch_num": batch_num,
+                    "increment_id": increment_id,
+                },
+            )
+            if r.get_batch_outstanding(batch_num) <= 0:
+                _enqueue_write_results(job_id, batch_num)
+            return None
         r.start_task(batch_num, increment_id)
 
     cutout_kwargs = {
@@ -1229,13 +1287,6 @@ def execute_cutout(
 
     finally:
         if is_async and remaining is not None and remaining <= 0:
-            celery_app.control.revoke(
-                BATCH_WATCHDOG_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=batch_num),
-                terminate=False,
-            )
-            write_results.apply_async(
-                kwargs={"job_id": job_id, "batch_num": batch_num},
-                task_id=WRITE_RESULTS_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=batch_num),
-            )
+            _enqueue_write_results(job_id, batch_num)
 
     return resp
