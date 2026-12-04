@@ -42,13 +42,14 @@ class SizeSpec(BaseModel):
         return u.Quantity([self.x, self.y], _UNIT_MAP[self.units])
 
 
-def to_pixels(value: float, units: str, plate_scale_arcsec: float) -> int:
+def to_pixels(value: float, units: str, plate_scale_arcsec: float | None) -> int:
     """Convert a size in the given units to an integer pixel count.
 
     Args:
         value: The magnitude of the size.
         units: One of "px", "s" (arcsec), "m" (arcmin), "d" (deg).
         plate_scale_arcsec: Mission plate scale in arcsec/pixel.
+          Required for angular sizes when converting to pixels.
 
     Returns:
         int: Size in pixels, rounded to the nearest integer.
@@ -62,11 +63,17 @@ def to_pixels(value: float, units: str, plate_scale_arcsec: float) -> int:
     if astropy_unit is u.pix:
         return round(quantity.value)
 
+    if plate_scale_arcsec is None or plate_scale_arcsec <= 0:
+        raise ValueError(
+            "A positive plate scale is required for angular sizes when converting to pixels: "
+            f"received {plate_scale_arcsec}"
+        )
+
     arcsec = quantity.to(u.arcsec).value
     return round(arcsec / plate_scale_arcsec)
 
 
-def size_spec_to_pixels(spec: SizeSpec, plate_scale_arcsec: float) -> tuple[int, int]:
+def size_spec_to_pixels(spec: SizeSpec, plate_scale_arcsec: float | None) -> tuple[int, int]:
     """Resolve a SizeSpec to an (x_px, y_px) tuple for a given mission plate scale."""
     return (
         to_pixels(spec.x, spec.units, plate_scale_arcsec),

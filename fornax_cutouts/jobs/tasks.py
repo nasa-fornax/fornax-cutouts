@@ -63,10 +63,11 @@ async def enqueue_task(task: Task | Callable[..., Any], **options: Any) -> Any:
 
 def cutout_queue_for_size(size: SizeSpec, mission: str | None) -> str:
     """Route a cutout to high_mem when its longest side reaches the large-cutout setting."""
-    if mission is None or mission in _PLACEHOLDER_MISSIONS:
-        return CUTOUTS_QUEUE
+    plate_scale_arcsec = None
+    if mission is not None and mission in cutout_registry.get_source_names():
+        plate_scale_arcsec = cutout_registry.get_mission(mission).metadata.pixel_size
 
-    size_px = size_spec_to_pixels(size, cutout_registry.get_mission(mission).metadata.pixel_size)
+    size_px = size_spec_to_pixels(size, plate_scale_arcsec)
     if max(size_px) >= CONFIG.worker.large_cutout_size:
         return HIGH_MEM_QUEUE
 
@@ -532,7 +533,7 @@ def write_results(self: Task, job_id: str, batch_num: int):
                 },
             )
 
-        else:
+        elif not job_in_flight:
             r.fail_job("No next batch and job not complete, unexpected state", ErrorType.FATAL)
             logger.error(
                 f"Job {job_id} write results {batch_num}: no next batch and job not complete",
@@ -1125,6 +1126,18 @@ def execute_color_preview(
     )
 
 
+def _enqueue_write_results(job_id: str, batch_num: int) -> None:
+    """Revoke the batch watchdog and enqueue the result writer for a finished batch."""
+    celery_app.control.revoke(
+        BATCH_WATCHDOG_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=batch_num),
+        terminate=False,
+    )
+    write_results.apply_async(
+        kwargs={"job_id": job_id, "batch_num": batch_num},
+        task_id=WRITE_RESULTS_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=batch_num),
+    )
+
+
 @celery_app.task(
     bind=True,
     pydantic=True,
@@ -1195,6 +1208,8 @@ def execute_cutout(
                     "increment_id": increment_id,
                 },
             )
+            if r.get_batch_outstanding(batch_num) <= 0:
+                _enqueue_write_results(job_id, batch_num)
             return None
         r.start_task(batch_num, increment_id)
 
@@ -1272,13 +1287,6 @@ def execute_cutout(
 
     finally:
         if is_async and remaining is not None and remaining <= 0:
-            celery_app.control.revoke(
-                BATCH_WATCHDOG_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=batch_num),
-                terminate=False,
-            )
-            write_results.apply_async(
-                kwargs={"job_id": job_id, "batch_num": batch_num},
-                task_id=WRITE_RESULTS_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=batch_num),
-            )
+            _enqueue_write_results(job_id, batch_num)
 
     return resp
