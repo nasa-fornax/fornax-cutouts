@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+import astrocut.exceptions
+import pytest
+from celery import Celery
+from celery.backends.base import Backend
 
 from fornax_cutouts.jobs.redis import TOTAL_PENDING_TASKS_KEY, RedisKeys, SyncRedisCutoutJob
-from fornax_cutouts.jobs.tasks import batch_watchdog
+from fornax_cutouts.jobs.tasks import batch_watchdog, execute_color_preview, execute_cutout
+from fornax_cutouts.models.base import TargetPosition
+from fornax_cutouts.utils.exceptions import SourceFileResolutionException
+from fornax_cutouts.utils.units import SizeSpec
 from tests.jobs.helpers import descriptor
 
 
@@ -74,3 +82,119 @@ class TestBatchWatchdog:
             kwargs={"job_id": job_id, "batch_num": 1},
             task_id=f"write_results-{job_id}-1",
         )
+
+
+def _execute_cutout_kwargs(*, batch_num: int) -> dict:
+    return {
+        "job_id": "job-123",
+        "source_file": "s3://bucket/image.asdf",
+        "target": TargetPosition(ra=81.683, dec=-69.9597),
+        "size": SizeSpec(x=240, units="px"),
+        "output_dir": "/tmp/out",
+        "mission": "roman",
+        "batch_num": batch_num,
+        "increment_id": 0,
+    }
+
+
+@patch("fornax_cutouts.jobs.tasks.generate_cutout")
+class TestExecuteCutoutErrorHandling:
+    def test_sync_invalid_query_returns_none(self, mock_generate):
+        mock_generate.side_effect = astrocut.exceptions.InvalidQueryError("Cutout contains no data")
+
+        result = execute_cutout.run(**_execute_cutout_kwargs(batch_num=0))
+
+        assert result is None
+
+    def test_sync_source_resolution_error_reraises(self, mock_generate):
+        mock_generate.side_effect = SourceFileResolutionException("s3://bucket/image.asdf")
+
+        with pytest.raises(SourceFileResolutionException):
+            execute_cutout.run(**_execute_cutout_kwargs(batch_num=0))
+
+    def test_sync_unexpected_error_reraises(self, mock_generate):
+        mock_generate.side_effect = RuntimeError("boom")
+
+        with pytest.raises(RuntimeError, match="boom"):
+            execute_cutout.run(**_execute_cutout_kwargs(batch_num=0))
+
+    @patch("fornax_cutouts.jobs.tasks.redis_client_factory")
+    @patch("fornax_cutouts.jobs.tasks.SyncRedisCutoutJob")
+    def test_async_invalid_query_skips_and_returns_none(self, mock_job_cls, _mock_redis, mock_generate):
+        mock_job = MagicMock()
+        mock_job.skip_task.return_value = 1
+        mock_job_cls.return_value = mock_job
+        mock_generate.side_effect = astrocut.exceptions.InvalidQueryError("Cutout contains no data")
+
+        result = execute_cutout.run(**_execute_cutout_kwargs(batch_num=1))
+
+        assert result is None
+        mock_job.skip_task.assert_called_once_with(1, 0)
+
+    @patch("fornax_cutouts.jobs.tasks.redis_client_factory")
+    @patch("fornax_cutouts.jobs.tasks.SyncRedisCutoutJob")
+    def test_async_source_resolution_error_fails_and_returns_none(self, mock_job_cls, _mock_redis, mock_generate):
+        mock_job = MagicMock()
+        mock_job.fail_task.return_value = 1
+        mock_job_cls.return_value = mock_job
+        mock_generate.side_effect = SourceFileResolutionException("s3://bucket/image.asdf")
+
+        result = execute_cutout.run(**_execute_cutout_kwargs(batch_num=1))
+
+        assert result is None
+        mock_job.fail_task.assert_called_once()
+
+    @patch("fornax_cutouts.jobs.tasks.redis_client_factory")
+    @patch("fornax_cutouts.jobs.tasks.SyncRedisCutoutJob")
+    def test_async_unexpected_error_fails_and_returns_none(self, mock_job_cls, _mock_redis, mock_generate):
+        mock_job = MagicMock()
+        mock_job.fail_task.return_value = 1
+        mock_job_cls.return_value = mock_job
+        mock_generate.side_effect = RuntimeError("boom")
+
+        result = execute_cutout.run(**_execute_cutout_kwargs(batch_num=1))
+
+        assert result is None
+        mock_job.fail_task.assert_called_once()
+
+
+@patch("fornax_cutouts.jobs.tasks.generate_color_preview")
+class TestExecuteColorPreviewErrorHandling:
+    def test_invalid_query_returns_none(self, mock_generate):
+        mock_generate.side_effect = astrocut.exceptions.InvalidQueryError("Cutout contains no data")
+
+        result = execute_color_preview.run(
+            red="s3://bucket/r.fits",
+            green="s3://bucket/g.fits",
+            blue="s3://bucket/b.fits",
+            target=TargetPosition(ra=81.683, dec=-69.9597),
+            size=SizeSpec(x=240, units="px"),
+            output_dir="/tmp/out",
+        )
+
+        assert result is None
+
+    def test_unexpected_error_reraises(self, mock_generate):
+        mock_generate.side_effect = RuntimeError("boom")
+
+        with pytest.raises(RuntimeError, match="boom"):
+            execute_color_preview.run(
+                red="s3://bucket/r.fits",
+                green="s3://bucket/g.fits",
+                blue="s3://bucket/b.fits",
+                target=TargetPosition(ra=81.683, dec=-69.9597),
+                size=SizeSpec(x=240, units="px"),
+                output_dir="/tmp/out",
+            )
+
+
+def test_source_file_resolution_exception_celery_roundtrip():
+    backend = Backend(app=Celery("test"))
+    exc = SourceFileResolutionException("s3://bucket/missing.fits")
+
+    meta = backend.prepare_exception(exc)
+    reconstructed = backend.exception_to_python(meta)
+
+    assert isinstance(reconstructed, SourceFileResolutionException)
+    assert reconstructed.source_file == "s3://bucket/missing.fits"
+    assert str(reconstructed) == "Source file s3://bucket/missing.fits could not be resolved"

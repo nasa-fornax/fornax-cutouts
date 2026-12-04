@@ -1082,17 +1082,29 @@ def execute_color_preview(
     target: TargetPosition | list[float],
     size: SizeSpec,
     output_dir: str,
-) -> CutoutResponse:
+) -> CutoutResponse | None:
     if isinstance(target, list):
         target = TargetPosition(ra=target[0], dec=target[1])
-    return generate_color_preview(
-        red=red,
-        green=green,
-        blue=blue,
-        target=target,
-        size=size,
-        output_dir=output_dir,
-    )
+    try:
+        return generate_color_preview(
+            red=red,
+            green=green,
+            blue=blue,
+            target=target,
+            size=size,
+            output_dir=output_dir,
+        )
+    except astrocut.exceptions.InvalidQueryError:
+        logger.info(
+            f"Color preview skipped (cutout has no data): red='{red}' green='{green}' blue='{blue}'",
+            extra={
+                "event": "color_preview_skipped",
+                "target": {"ra": target.ra, "dec": target.dec},
+                "size": size.model_dump(),
+                "source_files": {"red": red, "green": green, "blue": blue},
+            },
+        )
+        return None
 
 
 @celery_app.task(
@@ -1202,7 +1214,11 @@ def execute_cutout(
             | cutout_kwargs_dumped,
             exc_info=True,
         )
-    except Exception as e:  # noqa: BLE001, record any failure
+        # Only reraise for sync callers so FastAPI handlers see the exception (None is reserved for empty 204 cutouts).
+        # Async failures are already recorded in Redis via fail_task and no API caller awaits the task result.
+        if not is_async:
+            raise
+    except Exception as e:  # record any failure
         if is_async:
             remaining = r.fail_task(
                 batch_num=batch_num,
@@ -1221,6 +1237,8 @@ def execute_cutout(
             | cutout_kwargs_dumped,
             exc_info=True,
         )
+        if not is_async:
+            raise
 
     else:
         if is_async:
