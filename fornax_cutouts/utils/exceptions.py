@@ -67,4 +67,8 @@ class SourceFileResolutionException(Exception):
     def __init__(self, source_file: str, message: str = ""):
         self.source_file = source_file
         self.message = message or f"Source file {source_file} could not be resolved"
-        super().__init__(self.message)
+        # Pass args matching __init__ so Celery's cls(*exc.args) deserialization doesn't double-wrap message.
+        super().__init__(self.source_file, self.message)
+
+    def __str__(self) -> str:
+        return self.message
