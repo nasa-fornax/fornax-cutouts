@@ -573,6 +573,96 @@ class TestSync:
         assert "fake_source" in response.json()["detail"]
         api.execute_color_preview.apply_async.assert_not_called()
 
+    def test_single_cutout_preview_size_defaults_to_none(self, api):
+        response = api.client.get(
+            "/api/v0/cutouts/sync/single",
+            params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
+        )
+        assert response.status_code == 200
+        kwargs = api.execute_cutout.apply_async.call_args.kwargs["kwargs"]
+        assert kwargs["preview_size_px"] is None
+
+    def test_single_cutout_forwards_preview_size(self, api):
+        response = api.client.get(
+            "/api/v0/cutouts/sync/single",
+            params={
+                "filename": _SYNC_FILENAME,
+                "ra": _SYNC_RA,
+                "dec": _SYNC_DEC,
+                "size": _SYNC_SIZE,
+                "preview_size_px": 123,
+            },
+        )
+        assert response.status_code == 200
+        kwargs = api.execute_cutout.apply_async.call_args.kwargs["kwargs"]
+        assert kwargs["preview_size_px"] == 123
+
+    def test_color_preview_forwards_preview_size(self, api):
+        response = api.client.get(
+            "/api/v0/cutouts/sync/color",
+            params={
+                "red": _SYNC_RED,
+                "green": _SYNC_GREEN,
+                "blue": _SYNC_BLUE,
+                "ra": _SYNC_RA,
+                "dec": _SYNC_DEC,
+                "size": _SYNC_SIZE,
+                "preview_size_px": 123,
+            },
+        )
+        assert response.status_code == 200
+        kwargs = api.execute_color_preview.apply_async.call_args.kwargs["kwargs"]
+        assert kwargs["preview_size_px"] == 123
+
+    @pytest.mark.parametrize("preview_size_px", [0, -5, 1.5])
+    def test_single_cutout_rejects_invalid_preview_size(self, api, preview_size_px):
+        response = api.client.get(
+            "/api/v0/cutouts/sync/single",
+            params={
+                "filename": _SYNC_FILENAME,
+                "ra": _SYNC_RA,
+                "dec": _SYNC_DEC,
+                "size": _SYNC_SIZE,
+                "preview_size_px": preview_size_px,
+            },
+        )
+        assert response.status_code == 422
+        api.execute_cutout.apply_async.assert_not_called()
+
+    def test_single_cutout_rejects_preview_size_over_inferred_mission_max(self, api, monkeypatch):
+        monkeypatch.setattr(api.source, "source_file_patterns", ("s3://example/source/*",))
+        response = api.client.get(
+            "/api/v0/cutouts/sync/single",
+            params={
+                "filename": _SYNC_FILENAME,
+                "ra": _SYNC_RA,
+                "dec": _SYNC_DEC,
+                "size": 2,
+                "preview_size_px": 5,
+            },
+        )
+        assert response.status_code == 422
+        assert "preview size of 5 px" in response.json()["detail"]
+        api.execute_cutout.apply_async.assert_not_called()
+
+    def test_color_preview_rejects_preview_size_over_inferred_mission_max(self, api, monkeypatch):
+        monkeypatch.setattr(api.source, "source_file_patterns", ("*/blue.fits",))
+        response = api.client.get(
+            "/api/v0/cutouts/sync/color",
+            params={
+                "red": _SYNC_RED,
+                "green": _SYNC_GREEN,
+                "blue": _SYNC_BLUE,
+                "ra": _SYNC_RA,
+                "dec": _SYNC_DEC,
+                "size": 2,
+                "preview_size_px": 5,
+            },
+        )
+        assert response.status_code == 422
+        assert "preview size of 5 px" in response.json()["detail"]
+        api.execute_color_preview.apply_async.assert_not_called()
+
 
 class TestMetadata:
     def test_all_missions(self, client):
