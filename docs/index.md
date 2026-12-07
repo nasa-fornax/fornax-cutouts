@@ -94,7 +94,7 @@ When a client submits an async cutout request, the job moves through the followi
 stateDiagram-v2
     [*] --> PENDING: POST /async
     PENDING --> QUEUED: schedule_job task fires
-    QUEUED --> EXECUTING: batch_cutouts dispatches chord
+    QUEUED --> EXECUTING: batch_cutouts dispatches cutouts
     EXECUTING --> EXECUTING: execute_cutout tasks run in parallel
     EXECUTING --> COMPLETED: all cutouts written
     EXECUTING --> ERROR: unrecoverable failure
@@ -102,13 +102,13 @@ stateDiagram-v2
     ERROR --> [*]
 ```
 
-Individual cutout tasks within a job run in parallel via a Celery [chord](https://docs.celeryq.dev/en/stable/userguide/canvas.html#chords). Results are written to Parquet files in batches and are queryable via the results endpoints before the job finishes.
+Individual cutout tasks within a job run in parallel. Each task records its result in Redis, and the task that finishes the batch enqueues the result writer. Results are written to Parquet files in batches and are queryable via the results endpoints before the job finishes.
 
 ---
 
 ## Celery task pipeline
 
-On submission, the API enqueues **`schedule_job`**, which validates parameters, materializes per-cutout **descriptors** in Redis, and starts **`batch_cutouts`**. Each `batch_cutouts` run builds a **chord**: parallel **`execute_cutout`** workers (queue `cutouts`) followed by a single **`write_results`** callback (queue `high_mem`) that appends to Parquet and either schedules the next batch or marks the job complete. See [Celery tasks and the async pipeline](celery-tasks.md) for task tables, queue notes, and dependency diagrams.
+On submission, the API enqueues **`schedule_job`**, which validates parameters, materializes per-cutout **descriptors** in Redis, and starts **`batch_cutouts`**. Each `batch_cutouts` run dispatches parallel **`execute_cutout`** workers (queue `cutouts`). When the batch's Redis outstanding counter reaches zero, **`write_results`** (queue `high_mem`) appends to Parquet and either schedules the next batch or marks the job complete. See [Celery tasks and the async pipeline](celery-tasks.md) for task tables, queue notes, and dependency diagrams.
 
 ---
 

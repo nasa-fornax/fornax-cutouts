@@ -64,7 +64,7 @@ Nested under `CUTOUTS__WORKER__`.
 | `CUTOUTS__WORKER__BATCH_SIZE_PER_WORKER`          | `int`    | `5`              | Number of cutout tasks dispatched per worker per batch. Tuning this affects memory usage and throughput.                  |
 | `CUTOUTS__WORKER__PREFETCH_MULTIPLIER`            | `int`    | `1`              | Celery prefetch multiplier. Keep at `1` for memory-intensive workloads.                                                   |
 | `CUTOUTS__WORKER__MAX_TASKS_PER_CHILD`            | `int`    | `0`              | Tasks a child process runs before Celery replaces it. `0` disables recycling, so the child runs until the worker stops.   |
-| `CUTOUTS__WORKER__BATCH_WATCHDOG_TIMEOUT_MINUTES` | `int`    | `45`             | Minutes after a batch chord is dispatched before a watchdog task runs to recover stuck or incomplete batches.             |
+| `CUTOUTS__WORKER__BATCH_WATCHDOG_TIMEOUT_MINUTES` | `int`    | `45`             | Minutes after a batch is dispatched before a watchdog task runs to recover stuck or incomplete batches.                   |
 | `CUTOUTS__WORKER__LARGE_CUTOUT_SIZE`              | `int`    | `2000`           | Longest cutout side, in pixels, at or above which `execute_cutout` is sent to the `high_mem` queue instead of `cutouts`.  |
 
 ---
