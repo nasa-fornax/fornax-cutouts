@@ -1,7 +1,7 @@
 from enum import StrEnum
 from pathlib import Path
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -42,14 +42,9 @@ class WorkerConfig(BaseModel):
     redis_prefix: str | None = None
     batch_size_per_worker: int = 5
     prefetch_multiplier: int = 1
-    max_tasks_per_child: int | None = None
+    max_tasks_per_child: int = Field(default=0, ge=0)
     batch_watchdog_timeout_minutes: int = 45
     large_cutout_size: int = Field(default=2000, ge=1)
-
-    @field_validator("max_tasks_per_child", mode="after")
-    @classmethod
-    def _unlimited_max_tasks(cls, value: int | None) -> int | None:
-        return None if value is None or value <= 0 else value
 
 
 class StorageConfig(BaseModel):
