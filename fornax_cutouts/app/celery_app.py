@@ -50,7 +50,7 @@ conf_update = {
     "task_reject_on_worker_lost": True,
     "worker_prefetch_multiplier": CONFIG.worker.prefetch_multiplier,
 }
-if CONFIG.worker.max_tasks_per_child is not None:
+if CONFIG.worker.max_tasks_per_child:
     conf_update["worker_max_tasks_per_child"] = CONFIG.worker.max_tasks_per_child
 
 if CONFIG.redis.use_ssl:
