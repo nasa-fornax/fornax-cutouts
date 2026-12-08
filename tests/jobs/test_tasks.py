@@ -6,6 +6,7 @@ import json
 from unittest.mock import Mock, patch
 
 import pytest
+from vo_models.uws.types import ExecutionPhase
 
 from fornax_cutouts.jobs.redis import TOTAL_PENDING_TASKS_KEY, RedisKeys, SyncRedisCutoutJob
 from fornax_cutouts.jobs.tasks import (
@@ -13,8 +14,10 @@ from fornax_cutouts.jobs.tasks import (
     batch_cutouts,
     batch_watchdog,
     cutout_queue_for_size,
+    execute_cutout,
     write_results,
 )
+from fornax_cutouts.models.base import TargetPosition
 from fornax_cutouts.sources import cutout_registry
 from fornax_cutouts.utils.units import SizeSpec
 from tests.jobs.helpers import descriptor
@@ -240,3 +243,113 @@ class TestWriteResultsCompletion:
         assert int(sync_redis.get(keys.executing_task_count)) == 1
         mock_revoke.assert_not_called()
         mock_batch.assert_not_called()
+
+    def test_completes_job_when_counts_match(self, mock_redis_factory, mock_batch, sync_redis, job_id):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        _store_batch_descriptors(sync_redis, job_id, 1, [descriptor(job_id, "a.fits")])
+        sync_redis.set(keys.total_task_count, 1)
+        sync_redis.set(keys.completed_task_count, 1)
+        sync_redis.hset(keys.batch_results(1), "0", "null")
+        sync_redis.json().set(keys.uws, "$.phase", ExecutionPhase.EXECUTING)
+
+        write_results.run(job_id=job_id, batch_num=1)
+
+        uws = sync_redis.json().get(keys.uws)
+        assert uws["phase"] == ExecutionPhase.COMPLETED
+        assert uws["end_time"] is not None
+        assert "error_summary" not in uws
+        mock_batch.assert_not_called()
+
+    def test_fails_job_when_counts_do_not_match_and_nothing_is_in_flight(
+        self, mock_redis_factory, mock_batch, sync_redis, job_id
+    ):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        _store_batch_descriptors(sync_redis, job_id, 1, [descriptor(job_id, "a.fits")])
+        sync_redis.set(keys.total_task_count, 2)
+        sync_redis.set(keys.completed_task_count, 1)
+        sync_redis.hset(keys.batch_results(1), "0", "null")
+        sync_redis.json().set(keys.uws, "$.phase", ExecutionPhase.EXECUTING)
+
+        write_results.run(job_id=job_id, batch_num=1)
+
+        uws = sync_redis.json().get(keys.uws)
+        assert uws["phase"] == ExecutionPhase.ERROR
+        assert uws["error_summary"]["message"] == "No next batch and job not complete, unexpected state"
+        assert uws["end_time"] is not None
+        mock_batch.assert_not_called()
+
+    def test_waits_while_job_is_in_flight(self, mock_redis_factory, mock_batch, sync_redis, job_id):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        _store_batch_descriptors(sync_redis, job_id, 1, [descriptor(job_id, "a.fits")])
+        sync_redis.set(keys.total_task_count, 2)
+        sync_redis.set(keys.completed_task_count, 1)
+        sync_redis.set(keys.executing_task_count, 1)
+        sync_redis.hset(keys.batch_results(1), "0", "null")
+        sync_redis.json().set(keys.uws, "$.phase", ExecutionPhase.EXECUTING)
+
+        write_results.run(job_id=job_id, batch_num=1)
+
+        uws = sync_redis.json().get(keys.uws)
+        assert uws["phase"] == ExecutionPhase.EXECUTING
+        assert uws.get("end_time") is None
+        assert "error_summary" not in uws
+        assert sync_redis.lrange(keys.pending_tasks, 0, -1) == []
+        assert int(sync_redis.get(keys.executing_task_count)) == 1
+        mock_batch.assert_not_called()
+
+
+def _run_redelivered_cutout(job_id: str):
+    return execute_cutout.run(
+        job_id=job_id,
+        source_file="a.fits",
+        target=TargetPosition(ra=10.0, dec=20.0),
+        size=SizeSpec(x=256, y=256, units="px"),
+        batch_num=1,
+        increment_id=0,
+    )
+
+
+@patch("fornax_cutouts.jobs.tasks.generate_cutout")
+@patch("fornax_cutouts.jobs.tasks.write_results.apply_async")
+@patch("fornax_cutouts.jobs.tasks.celery_app.control.revoke")
+@patch("fornax_cutouts.jobs.tasks.redis_client_factory")
+class TestExecuteCutoutRedelivery:
+    def test_skips_redelivery_while_batch_is_outstanding(
+        self, mock_redis_factory, mock_revoke, mock_write_results, mock_generate, sync_redis, job_id
+    ):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        sync_redis.hset(keys.batch_results(1), "0", "null")
+        sync_redis.set(keys.batch_outstanding(1), 1)
+        sync_redis.set(keys.queued_task_count, 1)
+
+        assert _run_redelivered_cutout(job_id) is None
+
+        mock_generate.assert_not_called()
+        mock_write_results.assert_not_called()
+        mock_revoke.assert_not_called()
+        assert int(sync_redis.get(keys.queued_task_count)) == 1
+        assert sync_redis.hexists(keys.batch_started(1), "0") == 0
+
+    def test_skips_redelivery_and_enqueues_write_when_batch_is_finished(
+        self, mock_redis_factory, mock_revoke, mock_write_results, mock_generate, sync_redis, job_id
+    ):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        sync_redis.hset(keys.batch_results(1), "0", "null")
+        sync_redis.set(keys.batch_outstanding(1), 0)
+        sync_redis.set(keys.queued_task_count, 1)
+
+        assert _run_redelivered_cutout(job_id) is None
+
+        mock_generate.assert_not_called()
+        mock_revoke.assert_called_once_with(f"batch_watchdog-{job_id}-1", terminate=False)
+        mock_write_results.assert_called_once_with(
+            kwargs={"job_id": job_id, "batch_num": 1},
+            task_id=f"write_results-{job_id}-1",
+        )
+        assert int(sync_redis.get(keys.queued_task_count)) == 1
+        assert sync_redis.hexists(keys.batch_started(1), "0") == 0
