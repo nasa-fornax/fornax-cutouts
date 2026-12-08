@@ -9,7 +9,6 @@ import astrocut.exceptions
 import pytest
 from celery import Celery
 from celery.backends.base import Backend
-
 from vo_models.uws.types import ErrorType, ExecutionPhase
 
 from fornax_cutouts.jobs.redis import TOTAL_PENDING_TASKS_KEY, AsyncRedisCutoutJob, RedisKeys, SyncRedisCutoutJob

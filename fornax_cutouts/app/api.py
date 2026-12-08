@@ -18,7 +18,7 @@ from fornax_cutouts.utils.exceptions import (
     CutoutJobNotFoundError,
     CutoutLimitExceededError,
     SourceFileResolutionException,
-    UnsupportedParameterError
+    UnsupportedParameterError,
 )
 from fornax_cutouts.utils.logging import get_logger, setup_api_logging
 from fornax_cutouts.utils.middleware import RequestLoggingMiddleware
