@@ -62,10 +62,21 @@ async def enqueue_task(task: Task | Callable[..., Any], **options: Any) -> Any:
 
 
 def cutout_queue_for_size(size: SizeSpec, mission: str | None) -> str:
-    """Route a cutout to high_mem when its longest side reaches the large-cutout setting."""
+    """Route a cutout to high_mem when its longest side reaches the large-cutout setting.
+
+    Angular sizes are estimated with the mission plate scale. Without a usable scale
+    (sync or unknown missions), route to high_mem: the pixel extent is unknown until
+    the worker reads the file WCS, and a large cutout must not land on the default queue.
+    """
     plate_scale_arcsec = None
-    if mission is not None and mission in cutout_registry.get_source_names():
-        plate_scale_arcsec = cutout_registry.get_mission(mission).metadata.pixel_size
+    if mission and mission not in _PLACEHOLDER_MISSIONS:
+        try:
+            plate_scale_arcsec = cutout_registry.get_mission(mission).metadata.pixel_size
+        except ValueError:
+            plate_scale_arcsec = None
+
+    if size.units != "px" and (plate_scale_arcsec is None or plate_scale_arcsec <= 0):
+        return HIGH_MEM_QUEUE
 
     size_px = size_spec_to_pixels(size, plate_scale_arcsec)
     if max(size_px) >= CONFIG.worker.large_cutout_size:
@@ -407,7 +418,11 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
     queue="high_mem",
 )
 def batch_watchdog(self: Task, job_id: str, batch_num: int, expected_count: int):
-    """Recover a stalled batch by requeueing stranded descriptors."""
+    """Enqueue write_results when a batch is still outstanding after its deadline.
+
+    Requeueing cutouts that never reported is left to write_results, which knows which
+    results were actually persisted.
+    """
     r = SyncRedisCutoutJob(redis_client=redis_client_factory(), job_id=job_id)
     outstanding = r.get_batch_outstanding(batch_num)
     if outstanding <= 0:
@@ -415,7 +430,7 @@ def batch_watchdog(self: Task, job_id: str, batch_num: int, expected_count: int)
 
     owner_id = r.get_job_owner_id()
     logger.warning(
-        f"Job {job_id} watchdog {batch_num}: recovering stalled batch (outstanding={outstanding})",
+        f"Job {job_id} watchdog {batch_num}: batch still outstanding ({outstanding}), enqueueing write_results",
         extra={
             "event": "batch_watchdog_recover",
             "job_id": job_id,
@@ -425,34 +440,56 @@ def batch_watchdog(self: Task, job_id: str, batch_num: int, expected_count: int)
             "expected_count": expected_count,
         },
     )
+    write_results.apply_async(
+        kwargs={"job_id": job_id, "batch_num": batch_num},
+        task_id=WRITE_RESULTS_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=batch_num),
+    )
 
+
+def _requeue_batch_tasks_missing_results(
+    r: SyncRedisCutoutJob,
+    job_id: str,
+    batch_num: int,
+    arrived_increment_ids: set[int],
+) -> int:
+    """Revoke cutouts that missed this results write and push them back to pending.
+
+    ``arrived_increment_ids`` is the set of increment ids present when the batch hash
+    was read. A result that lands after that read was not persisted, so the descriptor
+    is still requeued. The queued or executing counter is decremented only when the
+    result is still absent and that counter is still positive. A late finish has
+    already moved its counter.
+    """
+    job_status = r.get_job_result_status()
+    executing_tasks = job_status["executing_jobs"]
+    queued_tasks = job_status["queued_jobs"]
     descriptors = r.get_batch_descriptors(batch_num)
+
     stranded: list[dict] = []
-    for i in range(expected_count):
-        if not r.batch_result_hexists(batch_num, i):
-            stranded.append(descriptors[i])
-            celery_app.control.revoke(
-                EXECUTE_CUTOUT_TASK_ID_TEMPLATE.format(
-                    job_id=job_id,
-                    batch_num=batch_num,
-                    increment_id=i,
-                ),
-                terminate=True,
-            )
-            if r.batch_task_was_started(batch_num, i):
-                r.decrement_executing_task_count()
-            else:
-                r.decrement_queued_task_count()
+    for increment_id, descriptor in enumerate(descriptors):
+        if increment_id in arrived_increment_ids:
+            continue
+        celery_app.control.revoke(
+            EXECUTE_CUTOUT_TASK_ID_TEMPLATE.format(
+                job_id=job_id,
+                batch_num=batch_num,
+                increment_id=increment_id,
+            ),
+            terminate=True,
+        )
+        if not r.batch_result_hexists(batch_num, increment_id):
+            if r.batch_task_was_started(batch_num, increment_id):
+                if executing_tasks > 0:
+                    executing_tasks = r.decrement_executing_task_count()
+            elif queued_tasks > 0:
+                queued_tasks = r.decrement_queued_task_count()
+        stranded.append(descriptor)
 
     if stranded:
         r.push_pending_tasks(stranded)
         r.increment_total_pending_tasks(len(stranded))
 
-    r.reset_batch_outstanding(batch_num)
-    write_results.apply_async(
-        kwargs={"job_id": job_id, "batch_num": batch_num},
-        task_id=WRITE_RESULTS_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=batch_num),
-    )
+    return len(stranded)
 
 
 @celery_app.task(
@@ -462,7 +499,9 @@ def batch_watchdog(self: Task, job_id: str, batch_num: int, expected_count: int)
 def write_results(self: Task, job_id: str, batch_num: int):
     """
     Batch result writer: collects completed cutout results and writes them to AsyncCutoutResults.
-    Checks if the job is complete, and if not, schedules the next batch
+    Cutouts with no result in this write, including ones still queued or executing, are revoked
+    and pushed back onto the pending list. Checks if the job is complete, and if not, schedules
+    the next batch.
 
     Args:
         job_id (str): The job ID to write results for
@@ -476,7 +515,7 @@ def write_results(self: Task, job_id: str, batch_num: int):
         results = r.get_batch_results(batch_num)
 
         cutout_results = []
-        for result in results:
+        for result in results.values():
             if result is None:
                 continue
             elif isinstance(result, dict):
@@ -491,6 +530,24 @@ def write_results(self: Task, job_id: str, batch_num: int):
             results_writer = CutoutResults(job_id)
             results_writer.add_results(results=cutout_results, batch_num=batch_num)
         write_results_time = time.perf_counter()
+
+        requeued = _requeue_batch_tasks_missing_results(
+            r,
+            job_id,
+            batch_num,
+            arrived_increment_ids=set(results.keys()),
+        )
+        if requeued:
+            logger.warning(
+                f"Job {job_id} write results {batch_num}: requeueing {requeued} cutout(s) that missed this write.",
+                extra={
+                    "event": "inflight_tasks_requeued",
+                    "job_id": job_id,
+                    "owner_id": owner_id,
+                    "batch_num": batch_num,
+                    "requeued": requeued,
+                },
+            )
 
         job_status = r.get_job_result_status()
         pending_tasks = job_status["pending_jobs"]

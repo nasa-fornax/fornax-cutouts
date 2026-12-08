@@ -10,7 +10,13 @@ from fastapi_utils.cbv import cbv
 from fsspec import AbstractFileSystem, filesystem
 
 from fornax_cutouts.config import CONFIG
-from fornax_cutouts.jobs.tasks import cutout_queue_for_size, enqueue_task, execute_color_preview, execute_cutout
+from fornax_cutouts.jobs.tasks import (
+    CUTOUTS_QUEUE,
+    cutout_queue_for_size,
+    enqueue_task,
+    execute_color_preview,
+    execute_cutout,
+)
 from fornax_cutouts.models.base import TargetPosition
 from fornax_cutouts.models.cutouts import CutoutResponse
 from fornax_cutouts.sources import cutout_registry
@@ -129,6 +135,8 @@ class CutoutsSyncHandler:
 
         output_dir = f"{CONFIG.storage.prefix}/cutouts/sync/{job_id}"
         task_uid = uuid.uuid4().hex[:12]
+        celery_queue = cutout_queue_for_size(size_spec, cutout_registry.infer_mission(filename))
+        celery_priority = 0 if celery_queue == CUTOUTS_QUEUE else 2
 
         async_result = await enqueue_task(
             execute_cutout,
@@ -143,8 +151,8 @@ class CutoutsSyncHandler:
                 "mission": "sync",
             },
             task_id=f"sync-single-{job_id}-{task_uid}",
-            priority=0,
-            queue=cutout_queue_for_size(size_spec, cutout_registry.infer_mission(filename)),
+            priority=celery_priority,
+            queue=celery_queue,
         )
         ret = await _wait_for_result(async_result, timeout=CONFIG.redis.timeout)
         ret = CutoutResponse.model_validate(ret)

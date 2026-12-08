@@ -50,49 +50,27 @@ class TestBatchWatchdog:
 
         mock_write_results.apply_async.assert_not_called()
 
-    def test_requeues_queued_stranded_tasks(self, mock_redis_factory, mock_write_results, sync_redis, job_id):
-        mock_redis_factory.return_value = sync_redis
-        keys = RedisKeys(job_id)
-        descriptors = [descriptor(job_id, "a.fits"), descriptor(job_id, "b.fits"), descriptor(job_id, "c.fits")]
-        _store_batch_descriptors(sync_redis, job_id, 1, descriptors)
-        sync_redis.delete(keys.batch_started(1))
-        sync_redis.set(keys.batch_outstanding(1), 2)
-        sync_redis.set(keys.queued_task_count, 2)
-        sync_redis.hset(keys.batch_results(1), "0", '{"mission": "test"}')
-
-        batch_watchdog.run(job_id=job_id, batch_num=1, expected_count=3)
-
-        pending = [json.loads(raw) for raw in sync_redis.lrange(keys.pending_tasks, 0, -1)]
-        assert pending == [descriptors[1], descriptors[2]]
-        assert int(sync_redis.get(keys.queued_task_count)) == 0
-        assert int(sync_redis.get(TOTAL_PENDING_TASKS_KEY)) == 2
-        assert SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id).get_batch_outstanding(1) == 0
-        mock_write_results.apply_async.assert_called_once_with(
-            kwargs={"job_id": job_id, "batch_num": 1},
-            task_id=f"write_results-{job_id}-1",
-        )
-
     @patch("fornax_cutouts.jobs.tasks.celery_app.control.revoke")
-    def test_requeues_started_stranded_tasks(
+    def test_enqueues_write_results_without_requeueing(
         self, mock_revoke, mock_redis_factory, mock_write_results, sync_redis, job_id
     ):
         mock_redis_factory.return_value = sync_redis
         keys = RedisKeys(job_id)
-        descriptors = [descriptor(job_id, "a.fits"), descriptor(job_id, "b.fits")]
+        descriptors = [descriptor(job_id, "a.fits"), descriptor(job_id, "b.fits"), descriptor(job_id, "c.fits")]
         _store_batch_descriptors(sync_redis, job_id, 1, descriptors)
-        sync_redis.set(keys.batch_outstanding(1), 1)
+        sync_redis.set(keys.batch_outstanding(1), 2)
+        sync_redis.set(keys.queued_task_count, 1)
         sync_redis.set(keys.executing_task_count, 1)
         sync_redis.hset(keys.batch_results(1), "0", '{"mission": "test"}')
         sync_redis.hset(keys.batch_started(1), "1", "1")
 
-        batch_watchdog.run(job_id=job_id, batch_num=1, expected_count=2)
+        batch_watchdog.run(job_id=job_id, batch_num=1, expected_count=3)
 
-        pending = [json.loads(raw) for raw in sync_redis.lrange(keys.pending_tasks, 0, -1)]
-        assert pending == [descriptors[1]]
-        assert int(sync_redis.get(keys.executing_task_count)) == 0
-        assert int(sync_redis.get(TOTAL_PENDING_TASKS_KEY)) == 1
-        assert SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id).get_batch_outstanding(1) == 0
-        mock_revoke.assert_called_once_with(f"execute_cutout-{job_id}-1-1", terminate=True)
+        assert sync_redis.lrange(keys.pending_tasks, 0, -1) == []
+        assert int(sync_redis.get(keys.queued_task_count)) == 1
+        assert int(sync_redis.get(keys.executing_task_count)) == 1
+        assert SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id).get_batch_outstanding(1) == 2
+        mock_revoke.assert_not_called()
         mock_write_results.apply_async.assert_called_once_with(
             kwargs={"job_id": job_id, "batch_num": 1},
             task_id=f"write_results-{job_id}-1",
@@ -113,9 +91,9 @@ class TestCutoutQueueForSize:
         size = SizeSpec(x=600, y=600, units="s")
         assert cutout_queue_for_size(size, mission="ps1") == HIGH_MEM_QUEUE
 
-    def test_angular_size_without_plate_scale_stays_on_cutouts(self):
+    def test_angular_size_without_plate_scale_uses_high_mem(self):
         size = SizeSpec(x=10, y=10, units="s")
-        assert cutout_queue_for_size(size, mission="sync") == "cutouts"
+        assert cutout_queue_for_size(size, mission="sync") == HIGH_MEM_QUEUE
 
 
 @patch("fornax_cutouts.jobs.tasks.execute_cutout.apply_async")
@@ -167,3 +145,98 @@ class TestWriteResultsCompletion:
             kwargs={"job_id": job_id, "batch_num": 2},
             task_id=f"batch_cutouts-{job_id}-2",
         )
+
+    @patch("fornax_cutouts.jobs.tasks.celery_app.control.revoke")
+    def test_requeues_inflight_tasks_missing_from_results(
+        self, mock_revoke, mock_redis_factory, mock_batch, sync_redis, job_id
+    ):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        descriptors = [descriptor(job_id, "a.fits"), descriptor(job_id, "b.fits")]
+        _store_batch_descriptors(sync_redis, job_id, 1, descriptors)
+        sync_redis.set(keys.total_task_count, 2)
+        sync_redis.set(keys.completed_task_count, 1)
+        sync_redis.set(keys.executing_task_count, 1)
+        sync_redis.set(keys.current_batch_num, 1)
+        sync_redis.hset(keys.batch_results(1), "0", "null")
+        sync_redis.hset(keys.batch_started(1), "1", "1")
+
+        write_results.run(job_id=job_id, batch_num=1)
+
+        pending = [json.loads(raw) for raw in sync_redis.lrange(keys.pending_tasks, 0, -1)]
+        assert pending == [descriptors[1]]
+        assert int(sync_redis.get(keys.executing_task_count)) == 0
+        assert int(sync_redis.get(TOTAL_PENDING_TASKS_KEY)) == 1
+        mock_revoke.assert_called_once_with(f"execute_cutout-{job_id}-1-1", terminate=True)
+        mock_batch.assert_called_once_with(
+            kwargs={"job_id": job_id, "batch_num": 2},
+            task_id=f"batch_cutouts-{job_id}-2",
+        )
+
+    @patch("fornax_cutouts.jobs.tasks.celery_app.control.revoke")
+    def test_requeues_queued_tasks_missing_from_results(
+        self, mock_revoke, mock_redis_factory, mock_batch, sync_redis, job_id
+    ):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        descriptors = [descriptor(job_id, "a.fits"), descriptor(job_id, "b.fits")]
+        _store_batch_descriptors(sync_redis, job_id, 1, descriptors)
+        sync_redis.set(keys.total_task_count, 2)
+        sync_redis.set(keys.completed_task_count, 1)
+        sync_redis.set(keys.queued_task_count, 1)
+        sync_redis.set(keys.current_batch_num, 1)
+        sync_redis.hset(keys.batch_results(1), "0", "null")
+
+        write_results.run(job_id=job_id, batch_num=1)
+
+        pending = [json.loads(raw) for raw in sync_redis.lrange(keys.pending_tasks, 0, -1)]
+        assert pending == [descriptors[1]]
+        assert int(sync_redis.get(keys.queued_task_count)) == 0
+        mock_revoke.assert_called_once_with(f"execute_cutout-{job_id}-1-1", terminate=True)
+        mock_batch.assert_called_once()
+
+    @patch("fornax_cutouts.jobs.tasks.celery_app.control.revoke")
+    def test_requeues_stranded_tasks_when_nothing_is_in_flight(
+        self, mock_revoke, mock_redis_factory, mock_batch, sync_redis, job_id
+    ):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        descriptors = [descriptor(job_id, "a.fits"), descriptor(job_id, "b.fits")]
+        _store_batch_descriptors(sync_redis, job_id, 1, descriptors)
+        sync_redis.set(keys.total_task_count, 2)
+        sync_redis.set(keys.completed_task_count, 1)
+        sync_redis.set(keys.current_batch_num, 1)
+        sync_redis.hset(keys.batch_results(1), "0", "null")
+
+        write_results.run(job_id=job_id, batch_num=1)
+
+        pending = [json.loads(raw) for raw in sync_redis.lrange(keys.pending_tasks, 0, -1)]
+        assert pending == [descriptors[1]]
+        assert int(sync_redis.get(keys.queued_task_count)) == 0
+        assert int(sync_redis.get(keys.executing_task_count)) == 0
+        mock_revoke.assert_called_once_with(f"execute_cutout-{job_id}-1-1", terminate=True)
+        mock_batch.assert_called_once_with(
+            kwargs={"job_id": job_id, "batch_num": 2},
+            task_id=f"batch_cutouts-{job_id}-2",
+        )
+
+    @patch("fornax_cutouts.jobs.tasks.celery_app.control.revoke")
+    def test_does_not_requeue_results_that_arrived(
+        self, mock_revoke, mock_redis_factory, mock_batch, sync_redis, job_id
+    ):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        descriptors = [descriptor(job_id, "a.fits")]
+        _store_batch_descriptors(sync_redis, job_id, 1, descriptors)
+        sync_redis.set(keys.total_task_count, 1)
+        sync_redis.set(keys.completed_task_count, 1)
+        sync_redis.set(keys.executing_task_count, 1)
+        sync_redis.set(keys.current_batch_num, 1)
+        sync_redis.hset(keys.batch_results(1), "0", "null")
+
+        write_results.run(job_id=job_id, batch_num=1)
+
+        assert sync_redis.lrange(keys.pending_tasks, 0, -1) == []
+        assert int(sync_redis.get(keys.executing_task_count)) == 1
+        mock_revoke.assert_not_called()
+        mock_batch.assert_not_called()

@@ -13,13 +13,13 @@ The application schedules each batch itself. `execute_cutout` tasks in a batch h
 
 ## Tasks and queues
 
-| Task             | Celery queue            | Role                                                                                                                                                                                                                                   |
-| ---------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schedule_job`   | `high_mem`              | Load job parameters from Redis, validate mission params, resolve sky positions to source files, push one **descriptor** per cutout onto a Redis pending list, set UWS phase to `EXECUTING`, then enqueue the first `batch_cutouts`.    |
-| `batch_cutouts`  | `high_mem`              | Pop up to one batch of descriptors (size scales with the `cutouts` worker pool and `batch_size_per_worker`), store them with an outstanding counter, schedule `batch_watchdog`, and `apply_async` one `execute_cutout` per descriptor. |
-| `execute_cutout` | `cutouts` or `high_mem` | Run `generate_cutout` (astrocut + upload to storage) and record the result in the batch's Redis hash. Cutouts whose longest side is at least `CUTOUTS__WORKER__LARGE_CUTOUT_SIZE` pixels are sent to `high_mem`.                       |
-| `write_results`  | `high_mem`              | Read the batch results from Redis, append successful cutouts to Parquet via `CutoutResults`, then either mark the job **completed** or enqueue the next `batch_cutouts` if descriptors remain.                                         |
-| `batch_watchdog` | `high_mem`              | Runs after `CUTOUTS__WORKER__BATCH_WATCHDOG_TIMEOUT_MINUTES`. If the batch is still outstanding, revoke stranded `execute_cutout` tasks, push their descriptors back onto the pending list, and enqueue `write_results`.               |
+| Task             | Celery queue            | Role                                                                                                                                                                                                                                                                                                                          |
+| ---------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schedule_job`   | `high_mem`              | Load job parameters from Redis, validate mission params, resolve sky positions to source files, push one **descriptor** per cutout onto a Redis pending list, set UWS phase to `EXECUTING`, then enqueue the first `batch_cutouts`.                                                                                           |
+| `batch_cutouts`  | `high_mem`              | Pop up to one batch of descriptors (size scales with the `cutouts` worker pool and `batch_size_per_worker`), store them with an outstanding counter, schedule `batch_watchdog`, and `apply_async` one `execute_cutout` per descriptor.                                                                                        |
+| `execute_cutout` | `cutouts` or `high_mem` | Run `generate_cutout` (astrocut + upload to storage) and record the result in the batch's Redis hash. Cutouts whose longest side is at least `CUTOUTS__WORKER__LARGE_CUTOUT_SIZE` pixels are sent to `high_mem`.                                                                                                              |
+| `write_results`  | `high_mem`              | Read the batch results from Redis and append successful cutouts to Parquet via `CutoutResults`. Revoke cutouts that missed this write, whether stranded or still in flight, and push their descriptors back onto the pending list. Then mark the job **completed** or enqueue the next `batch_cutouts` if descriptors remain. |
+| `batch_watchdog` | `high_mem`              | Runs after `CUTOUTS__WORKER__BATCH_WATCHDOG_TIMEOUT_MINUTES`. If the batch is still outstanding, enqueue `write_results`.                                                                                                                                                                                                     |
 
 ---
 
@@ -29,7 +29,7 @@ The application schedules each batch itself. `execute_cutout` tasks in a batch h
 2. **`schedule_job`** sets the phase to `QUEUED`, walks positions, resolves source image filenames through the source registry, validates the requested parameters, and pushes job descriptors (source path, target, size, output paths, mission metadata) onto the Redis pending list. It then enqueues the first **`batch_cutouts`** and sets the phase to `EXECUTING`.
 3. **`batch_cutouts`** pops a batch, stores the descriptors and an outstanding count in Redis, and dispatches every `execute_cutout` in that batch independently (subject to worker concurrency). It also schedules **`batch_watchdog`** with a delayed ETA.
 4. Each **`execute_cutout`** writes its result (or `null` on skip/failure) into the batch results hash and decrements the outstanding counter. When the counter reaches zero, that task revokes the watchdog and enqueues **`write_results`**. A redelivered task whose result is already recorded does not decrement again; if the counter is already zero it still enqueues `write_results`.
-5. **`write_results`** reads the hash, writes successful cutouts to a Parquet file in the job folder for the results endpoint, and deletes the batch keys. If pending descriptors remain, it enqueues the next **`batch_cutouts`**, going back to step 3. If every cutout is accounted for, it sets the UWS phase to `COMPLETED`.
+5. **`write_results`** reads the hash and writes successful cutouts to a Parquet file in the job folder for the results endpoint. Descriptors with no result in that read are revoked and pushed back onto the pending list, including cutouts that were still queued or executing. It then deletes the batch keys. If pending descriptors remain, it enqueues the next **`batch_cutouts`**, going back to step 3. If every cutout is accounted for, it sets the UWS phase to `COMPLETED`.
 
 If there are no cutouts to run (zero source filenames from the source registry), **`schedule_job`** completes the job immediately without starting `batch_cutouts`.
 
@@ -39,7 +39,7 @@ If reconcile finds more cutouts than the identity's budget allows, **`schedule_j
 
 ## Scheduling graph
 
-`execute_cutout` tasks in a batch do not wait on each other. Completion is Redis state: an outstanding counter plus a results hash keyed by increment id. **`write_results`** runs only after that counter hits zero, or after the watchdog gives up on the tasks that never finished. Across batches, **`batch_cutouts` and `write_results` alternate** until the pending list is empty.
+`execute_cutout` tasks in a batch do not wait on each other. Completion is Redis state: an outstanding counter plus a results hash keyed by increment id. **`write_results`** runs after that counter hits zero, or when the watchdog enqueues it because the batch is still outstanding. Across batches, **`batch_cutouts` and `write_results` alternate** until the pending list is empty.
 
 ### End-to-end flow
 
@@ -58,7 +58,7 @@ flowchart TB
     BC --> EC
     BC -.->|"ETA if the batch stalls"| WD
     EC -->|"Outstanding counter reaches 0"| WR
-    WD -->|"Stranded tasks requeued"| WR
+    WD -->|"Batch still outstanding"| WR
     WR -->|"Descriptors still pending"| BC
     WR -->|"All cutouts accounted for"| DONE
 ```
@@ -90,7 +90,7 @@ flowchart LR
 
 ### Stalled batch
 
-If workers die or tasks never report, `batch_watchdog` fires at its ETA. It revokes `execute_cutout` tasks that have no result yet, pushes those descriptors back onto the pending list, resets the outstanding counter, and enqueues `write_results` so the partial batch is persisted and the requeued descriptors can run in a later batch. A batch that already finished is a no-op: its outstanding counter is already zero, and a successful finish revokes the watchdog before the ETA.
+If workers die or tasks never report, `batch_watchdog` fires at its ETA. When the outstanding counter is still above zero, it enqueues `write_results` and does nothing else. `write_results` persists the results that arrived, revokes every cutout whose result missed that write, and pushes those descriptors back onto the pending list so a later batch can run them. That includes tasks still queued or executing and tasks that never recorded a result. A batch that already finished is a no-op: its outstanding counter is already zero, and a successful finish revokes the watchdog before the ETA.
 
 ---
 
@@ -98,7 +98,7 @@ If workers die or tasks never report, `batch_watchdog` fires at its ETA. It revo
 
 - **Batch sizing**: `batch_cutouts` uses `get_pool_size_for_queue("cutouts")` and `CONFIG.worker.batch_size_per_worker` to size each batch.
 - **Large cutouts**: `batch_cutouts` sends each `execute_cutout` whose longest side is at least `CUTOUTS__WORKER__LARGE_CUTOUT_SIZE` (default 2000 px) to the `high_mem` queue. Smaller cutouts stay on `cutouts`.
-- **Batch watchdog**: After each batch is dispatched, `batch_watchdog` is scheduled with an ETA of `CUTOUTS__WORKER__BATCH_WATCHDOG_TIMEOUT_MINUTES` (default `45`) to recover incomplete batches.
+- **Batch watchdog**: After each batch is dispatched, `batch_watchdog` is scheduled with an ETA of `CUTOUTS__WORKER__BATCH_WATCHDOG_TIMEOUT_MINUTES` (default `45`). If the batch is still outstanding, it enqueues `write_results`, which requeues cutouts that missed the write.
 - **Queues**: Deployments typically run workers subscribed to both `high_mem` and `cutouts` (or route them as needed) so orchestration and CPU/I/O cutouts can scale independently.
 
 See [Configuration](configuration.md) for worker-related environment variables and [Getting Started](getting-started.md) for running the API and workers locally.
