@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from importlib.resources import files
 from typing import Any
 
 from redis import Redis as SyncRedisClient
@@ -49,6 +50,9 @@ TERMINAL_PHASES = [
     ExecutionPhase.ABORTED,
     ExecutionPhase.ARCHIVED,
 ]
+_JOB_LUA = files("fornax_cutouts.jobs") / "lua"
+_START_TASK_SCRIPT = (_JOB_LUA / "start_task.lua").read_text(encoding="utf-8")
+_CLAIM_FINISH_SCRIPT = (_JOB_LUA / "claim_finish.lua").read_text(encoding="utf-8")
 
 
 @dataclass
@@ -639,6 +643,8 @@ class SyncRedisCutoutJob:
         self.__redis_client = redis_client
         self.__keys = RedisKeys(job_id)
         self.__destruction_ts: float | None = None
+        self.__start_task_script: Callable = redis_client.register_script(_START_TASK_SCRIPT)
+        self.__claim_finish_script: Callable = redis_client.register_script(_CLAIM_FINISH_SCRIPT)
 
     def __get_destruction_ts(self) -> float:
         """
@@ -816,7 +822,7 @@ class SyncRedisCutoutJob:
 
         Pipeline consolidation: ``decrement_executing_task_count``,
         ``decrement_queued_task_count``, and ``increment_total_pending_tasks`` are
-        candidates to merge here for the batch-watchdog requeue path.
+        candidates to merge here for the write_results requeue path.
 
         Args:
             all_task_kwargs (list[dict]): Task descriptor dicts to enqueue.
@@ -869,7 +875,7 @@ class SyncRedisCutoutJob:
         """
         Decrement the queued-task counter by ``amount``.
 
-        Pipeline consolidation: candidate for ``push_pending_tasks`` (batch-watchdog
+        Pipeline consolidation: candidate for ``push_pending_tasks`` (write_results
         requeue path).
 
         Args:
@@ -884,7 +890,7 @@ class SyncRedisCutoutJob:
         """
         Decrement the executing-task counter by ``amount``.
 
-        Pipeline consolidation: candidate for ``push_pending_tasks`` (batch-watchdog
+        Pipeline consolidation: candidate for ``push_pending_tasks`` (write_results
         requeue path).
 
         Args:
@@ -900,7 +906,7 @@ class SyncRedisCutoutJob:
         Increment the global pending-tasks metric across all jobs.
 
         Pipeline consolidation: candidate for ``set_total_task_count`` (schedule path)
-        and ``push_pending_tasks`` (batch-watchdog requeue path).
+        and ``push_pending_tasks`` (write_results requeue path).
 
         Args:
             amount (int): Number to add to the global counter.
@@ -935,7 +941,7 @@ class SyncRedisCutoutJob:
         """
         Reset a batch's outstanding counter to zero.
 
-        Pipeline consolidation: batch-watchdog counter adjustments
+        Pipeline consolidation: write_results requeue counter adjustments
         (``decrement_executing_task_count``, ``decrement_queued_task_count``,
         ``increment_total_pending_tasks``) are candidates to merge here.
 
@@ -988,27 +994,26 @@ class SyncRedisCutoutJob:
         """
         return bool(self.__redis_client.hexists(self.__keys.batch_started(batch_num), str(increment_id)))
 
-    def get_batch_results(self, batch_num: int) -> list[Any]:
+    def get_batch_results(self, batch_num: int) -> dict[int, Any]:
         """
-        Return all per-task results collected for a batch.
+        Return per-task results keyed by increment id.
 
         Args:
             batch_num (int): Batch identifier within this job.
 
         Returns:
-            list[Any]: Parsed result objects from the batch results hash (order not
-            guaranteed).
+            dict[int, Any]: Parsed results keyed by the batch increment id.
         """
         results = self.__redis_client.hgetall(self.__keys.batch_results(batch_num))
-        return [json.loads(raw) for raw in results.values()]
+        return {int(increment_id): json.loads(raw) for increment_id, raw in results.items()}
 
     # Task operations
     def start_task(self, batch_num: int, increment_id: int) -> bool:
         """
         Mark a task as started and move it from queued to executing.
 
-        A redelivered task (the worker was killed after the first start) does not move
-        the counters again.
+        The started-hash insert and the counter move are one Redis script. A redelivered
+        task does not move the counters again.
 
         Args:
             batch_num (int): Batch identifier within this job.
@@ -1017,39 +1022,59 @@ class SyncRedisCutoutJob:
         Returns:
             bool: True when this call recorded the start, False when it was already started.
         """
-        task_id = str(increment_id)
-        with self.__redis_client.pipeline() as pipe:
-            pipe.hsetnx(self.__keys.batch_started(batch_num), task_id, "1")
-            self.__expire(pipe, self.__keys.batch_started(batch_num))
-            inserted = pipe.execute()[0]
-        if not inserted:
-            return False
+        inserted = self.__start_task_script(
+            keys=[
+                self.__keys.batch_started(batch_num),
+                self.__keys.queued_task_count,
+                self.__keys.executing_task_count,
+            ],
+            args=[str(increment_id), int(self.__get_destruction_ts())],
+        )
+        return int(inserted) == 1
 
-        with self.__redis_client.pipeline() as pipe:
-            pipe.decr(self.__keys.queued_task_count)
-            pipe.incr(self.__keys.executing_task_count)
-            pipe.execute()
-        return True
+    def __claim_and_finish(
+        self,
+        batch_num: int,
+        increment_id: int,
+        result_payload: str,
+        *,
+        incr_key: str | None = None,
+        rpush_key: str | None = None,
+        rpush_payload: str | None = None,
+    ) -> tuple[bool, int]:
+        """
+        Record a task result once and update counters in the same Redis script.
 
-    def __claim_task_result(self, batch_num: int, increment_id: int, result_payload: str) -> bool:
-        """Insert the task result once. Returns False when this increment id was already recorded."""
-        with self.__redis_client.pipeline() as pipe:
-            pipe.hsetnx(self.__keys.batch_results(batch_num), str(increment_id), result_payload)
-            self.__expire(pipe, self.__keys.batch_results(batch_num))
-            inserted = pipe.execute()[0]
-        return bool(inserted)
+        Returns:
+            tuple[bool, int]: Whether this call inserted the result, and the outstanding
+            count afterward. A duplicate insert leaves the counters unchanged.
+        """
+        keys = [
+            self.__keys.batch_results(batch_num),
+            self.__keys.batch_outstanding(batch_num),
+            self.__keys.executing_task_count,
+        ]
+        effect = ""
+        extra = ""
+        if incr_key is not None:
+            keys.append(incr_key)
+            effect = "incr"
+        elif rpush_key is not None:
+            keys.append(rpush_key)
+            effect = "rpush"
+            extra = rpush_payload or ""
 
-    def __finish_task(self, batch_num: int, *counter_ops: tuple[str, str]) -> int:
-        """Decrement outstanding and executing, then increment any extra counters."""
-        with self.__redis_client.pipeline() as pipe:
-            pipe.decr(self.__keys.batch_outstanding(batch_num))
-            pipe.decr(self.__keys.executing_task_count)
-            for op, key in counter_ops:
-                if op == "incr":
-                    pipe.incr(key)
-                    self.__expire(pipe, key)
-            remaining = pipe.execute()[0]
-        return int(remaining) if remaining else 0
+        inserted, remaining = self.__claim_finish_script(
+            keys=keys,
+            args=[
+                str(increment_id),
+                result_payload,
+                int(self.__get_destruction_ts()),
+                effect,
+                extra,
+            ],
+        )
+        return int(inserted) == 1, int(remaining or 0)
 
     def skip_task(self, batch_num: int, increment_id: int) -> int:
         """
@@ -1065,9 +1090,13 @@ class SyncRedisCutoutJob:
         Returns:
             int: Remaining outstanding count for the batch.
         """
-        if not self.__claim_task_result(batch_num, increment_id, "null"):
-            return self.get_batch_outstanding(batch_num)
-        return self.__finish_task(batch_num, ("incr", self.__keys.skipped_task_count))
+        _, remaining = self.__claim_and_finish(
+            batch_num,
+            increment_id,
+            "null",
+            incr_key=self.__keys.skipped_task_count,
+        )
+        return remaining
 
     def fail_task(self, batch_num: int, increment_id: int, task_kwargs: dict, error_message: str) -> int:
         """
@@ -1086,17 +1115,18 @@ class SyncRedisCutoutJob:
         Returns:
             int: Remaining outstanding count for the batch.
         """
-        if not self.__claim_task_result(batch_num, increment_id, "null"):
-            return self.get_batch_outstanding(batch_num)
-
-        task_kwargs["error_message"] = error_message
-        with self.__redis_client.pipeline() as pipe:
-            pipe.decr(self.__keys.batch_outstanding(batch_num))
-            pipe.decr(self.__keys.executing_task_count)
-            pipe.rpush(self.__keys.failed_tasks, json_dumps_with_encoders(task_kwargs))
-            self.__expire(pipe, self.__keys.failed_tasks)
-            remaining = pipe.execute()[0]
-        return int(remaining) if remaining else 0
+        recorded = task_kwargs.copy()
+        recorded["error_message"] = error_message
+        inserted, remaining = self.__claim_and_finish(
+            batch_num,
+            increment_id,
+            "null",
+            rpush_key=self.__keys.failed_tasks,
+            rpush_payload=json_dumps_with_encoders(recorded),
+        )
+        if inserted:
+            task_kwargs["error_message"] = error_message
+        return remaining
 
     def complete_task(self, batch_num: int, increment_id: int, result_json: str | None) -> int:
         """
@@ -1114,9 +1144,13 @@ class SyncRedisCutoutJob:
             int: Remaining outstanding count for the batch.
         """
         payload = result_json if result_json is not None else "null"
-        if not self.__claim_task_result(batch_num, increment_id, payload):
-            return self.get_batch_outstanding(batch_num)
-        return self.__finish_task(batch_num, ("incr", self.__keys.completed_task_count))
+        _, remaining = self.__claim_and_finish(
+            batch_num,
+            increment_id,
+            payload,
+            incr_key=self.__keys.completed_task_count,
+        )
+        return remaining
 
     # Job operations
     def queue_job(self):

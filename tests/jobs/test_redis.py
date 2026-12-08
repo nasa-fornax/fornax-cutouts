@@ -189,7 +189,7 @@ class TestSyncRedisCutoutJobTaskOperations:
         assert int(sync_redis.get(keys.skipped_task_count)) == 1
         assert int(sync_redis.get(keys.executing_task_count)) == 0
         assert job.get_batch_outstanding(1) == 1
-        assert job.get_batch_results(1) == [None]
+        assert job.get_batch_results(1) == {0: None}
 
     def test_skip_task_returns_zero_for_last_task(self, sync_redis, job_id):
         job = _prepare_batch(sync_redis, job_id, 1)
@@ -263,3 +263,98 @@ class TestSyncRedisCutoutJobTaskOperations:
         assert sync_redis.llen(keys.failed_tasks) == 1
         assert int(sync_redis.get(keys.executing_task_count)) == 0
         assert job.get_batch_outstanding(1) == 1
+
+
+class _OmitFollowUpPipelines:
+    """Run the first pipeline and drop every later one, as if the worker died between them."""
+
+    def __init__(self, client):
+        self.calls = 0
+        self._client = client
+        self._pipeline = client.pipeline
+
+    def __enter__(self):
+        def pipeline(*args, **kwargs):
+            self.calls += 1
+            pipe = self._pipeline(*args, **kwargs)
+            if self.calls > 1:
+                pipe.execute = lambda *a, **k: None
+            return pipe
+
+        self._client.pipeline = pipeline
+        return self
+
+    def __exit__(self, *exc):
+        del self._client.pipeline
+        return False
+
+
+class TestTaskCounterAtomicity:
+    def test_start_task_counters_consistent_without_followup_pipeline(self, sync_redis, job_id):
+        job = _prepare_batch(sync_redis, job_id, 1)
+        keys = RedisKeys(job_id)
+
+        with _OmitFollowUpPipelines(sync_redis) as guard:
+            assert job.start_task(1, 0) is True
+            assert job.start_task(1, 0) is False
+
+        assert guard.calls <= 1
+        assert int(sync_redis.get(keys.queued_task_count)) == 0
+        assert int(sync_redis.get(keys.executing_task_count)) == 1
+        assert sync_redis.hexists(keys.batch_started(1), "0")
+        assert 0 < sync_redis.ttl(keys.batch_started(1)) <= CONFIG.async_ttl
+
+    def test_complete_task_counters_consistent_without_followup_pipeline(self, sync_redis, job_id):
+        job = _prepare_batch(sync_redis, job_id, 1)
+        keys = RedisKeys(job_id)
+        job.start_task(1, 0)
+
+        with _OmitFollowUpPipelines(sync_redis) as guard:
+            assert job.complete_task(1, 0, '{"mission": "ps1"}') == 0
+            assert job.complete_task(1, 0, '{"mission": "other"}') == 0
+
+        assert guard.calls <= 1
+        assert sync_redis.hget(keys.batch_results(1), "0") == '{"mission": "ps1"}'
+        assert int(sync_redis.get(keys.queued_task_count)) == 0
+        assert int(sync_redis.get(keys.executing_task_count)) == 0
+        assert int(sync_redis.get(keys.completed_task_count)) == 1
+        assert job.get_batch_outstanding(1) == 0
+        assert 0 < sync_redis.ttl(keys.batch_results(1)) <= CONFIG.async_ttl
+
+    def test_skip_task_counters_consistent_without_followup_pipeline(self, sync_redis, job_id):
+        job = _prepare_batch(sync_redis, job_id, 1)
+        keys = RedisKeys(job_id)
+        job.start_task(1, 0)
+
+        with _OmitFollowUpPipelines(sync_redis) as guard:
+            assert job.skip_task(1, 0) == 0
+            assert job.skip_task(1, 0) == 0
+
+        assert guard.calls <= 1
+        assert sync_redis.hget(keys.batch_results(1), "0") == "null"
+        assert int(sync_redis.get(keys.queued_task_count)) == 0
+        assert int(sync_redis.get(keys.executing_task_count)) == 0
+        assert int(sync_redis.get(keys.skipped_task_count)) == 1
+        assert job.get_batch_outstanding(1) == 0
+
+    def test_fail_task_counters_consistent_without_followup_pipeline(self, sync_redis, job_id):
+        job = _prepare_batch(sync_redis, job_id, 1)
+        keys = RedisKeys(job_id)
+        job.start_task(1, 0)
+        task_kwargs = descriptor(job_id, "a.fits")
+        duplicate = descriptor(job_id, "a.fits")
+
+        with _OmitFollowUpPipelines(sync_redis) as guard:
+            assert job.fail_task(1, 0, task_kwargs, "cutout failed") == 0
+            assert job.fail_task(1, 0, duplicate, "other failure") == 0
+
+        assert guard.calls <= 1
+        assert task_kwargs["error_message"] == "cutout failed"
+        assert "error_message" not in duplicate
+        assert sync_redis.llen(keys.failed_tasks) == 1
+        failed = json.loads(sync_redis.lrange(keys.failed_tasks, 0, -1)[0])
+        assert failed["error_message"] == "cutout failed"
+        assert int(sync_redis.get(keys.queued_task_count)) == 0
+        assert int(sync_redis.get(keys.executing_task_count)) == 0
+        assert job.get_batch_outstanding(1) == 0
+        assert 0 < sync_redis.ttl(keys.failed_tasks) <= CONFIG.async_ttl
