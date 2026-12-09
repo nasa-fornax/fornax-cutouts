@@ -14,6 +14,7 @@ import astrocut
 from astropy.coordinates import SkyCoord
 from celery import Task
 from fsspec import AbstractFileSystem, filesystem
+from PIL import Image
 from vo_models.uws.types import ErrorType
 from vo_models.voresource.types import UTCTimestamp
 
@@ -618,6 +619,7 @@ class CutoutHandler:
         output_dir: str,
         cutout_prefix: str = "cutout",
         colorize: bool = False,
+        preview_size_px: int | None = None,
     ) -> str:
         """
         Generate a preview image for the cutout.
@@ -626,6 +628,8 @@ class CutoutHandler:
             output_dir (str): Directory to save the preview image.
             cutout_prefix (str): Prefix for the preview image filename.
             colorize (bool): Whether to colorize the preview image.
+            preview_size_px (int | None): Size of the preview image in pixels.
+                Defaults to the pixel size of the cutout.
 
         Returns:
             str: Filename of the generated preview image.
@@ -671,6 +675,7 @@ class FITSCutoutHandler(CutoutHandler):
         output_dir: str,
         cutout_prefix: str = "cutout",
         colorize: bool = False,
+        preview_size_px: int | None = None,
     ) -> str:
         if self.cutout is None:
             self._make_cutout()
@@ -683,6 +688,8 @@ class FITSCutoutHandler(CutoutHandler):
         )
         if isinstance(img_fname, list):
             img_fname = img_fname[0]
+        if preview_size_px is not None:
+            resize_preview(img_fname, preview_size_px)
         return img_fname
 
     def get_size_px(self) -> tuple[int, int]:
@@ -724,6 +731,7 @@ class ASDFCutoutHandler(CutoutHandler):
         output_dir: str,
         cutout_prefix: str = "cutout",
         colorize: bool = False,
+        preview_size_px: int | None = None,
     ) -> str:
         if self.cutout is None:
             self._make_cutout()
@@ -735,6 +743,8 @@ class ASDFCutoutHandler(CutoutHandler):
             stretch=STRETCH,
             minmax_percent=MINMAX_PERCENT,
         )[0]
+        if preview_size_px is not None:
+            resize_preview(img_fname, preview_size_px)
         return img_fname
 
     def get_size_px(self) -> tuple[int, int]:
@@ -744,6 +754,21 @@ class ASDFCutoutHandler(CutoutHandler):
         # astrocut returns a table of (file, coordinate, cutout) rows; "cutout" is a Cutout2D
         ny, nx = self.cutout.cutouts[0]["cutout"].shape
         return (nx, ny)
+
+
+def resize_preview(img_fname: str, preview_size_px: int) -> None:
+    """Resize a preview image so its longest side is ``preview_size_px``."""
+    with Image.open(img_fname) as img:
+        width, height = img.size
+        scale = preview_size_px / max(width, height)
+        if scale == 1:
+            return
+        new_size = (max(1, round(width * scale)), max(1, round(height * scale)))
+
+        # Use nearest-neighbor going up so the individual pixels remain clear
+        resample = Image.Resampling.NEAREST if scale > 1 else Image.Resampling.LANCZOS
+        resized = img.resize(new_size, resample)
+    resized.save(img_fname)
 
 
 def setup_filesystem(output_dir: str) -> AbstractFileSystem:
@@ -799,6 +824,7 @@ def generate_cutout(
     job_id: str = "",
     owner_id: str | None = None,
     is_async: bool = True,
+    preview_size_px: int | None = None,
 ) -> CutoutResponse:
     """
     Execute a cutout within the specific source file
@@ -820,6 +846,7 @@ def generate_cutout(
             Defaults to "".
         is_async (bool, optional): Whether the cutout is being generated asynchronously, this is for logging purposes.
             Defaults to True.
+        preview_size_px (int, optional): Size of the jpeg preview in pixels. Defaults to the pixel size of the cutout.
     """
     metadata = metadata or {}
     mission = _resolve_mission(source_file, mission)
@@ -867,7 +894,7 @@ def generate_cutout(
         cutout_write_time = time.perf_counter()
 
         if generate_preview:
-            img_fname = cutout_handler.make_preview(temp_output_dir, cutout_prefix)
+            img_fname = cutout_handler.make_preview(temp_output_dir, cutout_prefix, preview_size_px=preview_size_px)
         jpg_write_time = time.perf_counter()
 
         if cutout_fname:
@@ -970,6 +997,7 @@ def generate_color_preview(
     target: TargetPosition,
     size: SizeSpec,
     output_dir: str,
+    preview_size_px: int | None = None,
 ) -> CutoutResponse:
     """
     Generate a color preview of a cutout
@@ -1008,6 +1036,7 @@ def generate_color_preview(
             output_dir=temp_output_dir,
             cutout_prefix=cutout_prefix,
             colorize=True,
+            preview_size_px=preview_size_px,
         )
         write_time = time.perf_counter()
 
@@ -1082,6 +1111,7 @@ def execute_color_preview(
     target: TargetPosition | list[float],
     size: SizeSpec,
     output_dir: str,
+    preview_size_px: int | None = None,
 ) -> CutoutResponse | None:
     if isinstance(target, list):
         target = TargetPosition(ra=target[0], dec=target[1])
@@ -1093,6 +1123,7 @@ def execute_color_preview(
             target=target,
             size=size,
             output_dir=output_dir,
+            preview_size_px=preview_size_px,
         )
     except astrocut.exceptions.InvalidQueryError:
         logger.info(
@@ -1126,6 +1157,7 @@ def execute_cutout(
     batch_num: int = 0,
     increment_id: int = 0,
     owner_id: str | None = None,
+    preview_size_px: int | None = None,
 ) -> CutoutResponse | None:
     """
     Generate a cutout within the specific source file
@@ -1148,6 +1180,7 @@ def execute_cutout(
         batch_num (int): Async batch identifier; 0 for non-batched (e.g. sync) tasks.
         increment_id (int): Index within the batch for Redis aggregation.
         owner_id (str | None): Job owner resolved once per batch. Anonymous jobs pass None.
+        preview_size_px (int | None): Size the jpeg preview in pixels. Defaults to the pixel size of the cutout.
     """
     # Save task kwargs for logging, if needed
     task_kwargs = locals().copy()
@@ -1179,6 +1212,7 @@ def execute_cutout(
         "mission": mission,
         "metadata": metadata,
         "is_async": is_async,
+        "preview_size_px": preview_size_px,
     }
 
     cutout_kwargs_dumped = cutout_kwargs.copy()

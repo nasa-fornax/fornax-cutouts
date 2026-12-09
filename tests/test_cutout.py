@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+from PIL import Image
 
 from fornax_cutouts.jobs.tasks import generate_color_preview, generate_cutout
 from fornax_cutouts.models.base import TargetPosition
@@ -96,6 +97,64 @@ def test_generate_preview_asdf(tmp_path):
     assert response.size_px == (10, 10)
     assert response.position == TargetPosition(ra=cutout_ra, dec=cutout_dec)
     assert response.mission_extras == {}
+
+
+@pytest.mark.parametrize("preview_size_px", [4, 10, 50])
+def test_generate_preview_asdf_respects_preview_size(tmp_path, preview_size_px):
+    response = generate_cutout(
+        source_file=CUTOUT_FILE_ASDF,
+        target=TargetPosition(ra=8.46340835, dec=-43.8514),
+        size=SizeSpec(x=10),
+        output_dir=str(tmp_path),
+        generate_preview=True,
+        generate_science=False,
+        preview_size_px=preview_size_px,
+    )
+    with Image.open(response.preview) as img:
+        assert img.size == (preview_size_px, preview_size_px)
+    assert response.size_px == (10, 10)
+
+
+def test_generate_preview_fits_scales_longest_side_to_preview_size(tmp_path):
+    response = generate_cutout(
+        source_file="tests/data/rings.v3.skycell.2627.066.stk.g.unconv_shrink.fits.gz",
+        target=TargetPosition(ra=188.27856215089, dec=82.56394517878),
+        size=SizeSpec(x=20, y=10),
+        output_dir=str(tmp_path),
+        generate_preview=True,
+        preview_size_px=40,
+    )
+    with Image.open(response.preview) as img:
+        assert img.size == (40, 20)
+    assert response.size_px == (20, 10)
+
+
+def test_generate_preview_defaults_to_cutout_pixel_size(tmp_path):
+    response = generate_cutout(
+        source_file=CUTOUT_FILE_ASDF,
+        target=TargetPosition(ra=8.46340835, dec=-43.8514),
+        size=SizeSpec(x=10),
+        output_dir=str(tmp_path),
+        generate_preview=True,
+        generate_science=False,
+    )
+    with Image.open(response.preview) as img:
+        assert img.size == (10, 10)
+
+
+def test_generate_color_preview_respects_preview_size(tmp_path):
+    response = generate_color_preview(
+        "tests/data/rings.v3.skycell.2627.066.stk.i.unconv_shrink.fits",
+        "tests/data/rings.v3.skycell.2627.066.stk.g.unconv_shrink.fits.gz",
+        "tests/data/rings.v3.skycell.2627.066.stk.r.unconv_shrink.fits",
+        TargetPosition(ra=188.27856215089, dec=82.56394517878),
+        SizeSpec(x=10),
+        output_dir=str(tmp_path),
+        preview_size_px=25,
+    )
+    with Image.open(response.preview) as img:
+        assert img.size == (25, 25)
+        assert img.mode == "RGB"
 
 
 def test_cutout_fits_gz(tmp_path):

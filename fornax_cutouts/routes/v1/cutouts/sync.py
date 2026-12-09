@@ -67,6 +67,25 @@ def _check_max_cutout_size(source_files: list[str], size: SizeSpec) -> None:
             )
 
 
+def _check_max_preview_size(source_files: list[str], preview_size_px: int | None) -> None:
+    """Raise a 422 if ``preview_size_px`` exceeds the max cutout size of any mission inferred from ``source_files``."""
+    if preview_size_px is None:
+        return
+    for source_file in source_files:
+        mission = cutout_registry.infer_mission(source_file)
+        if mission is None:
+            continue
+        max_size = cutout_registry.get_mission(mission).metadata.max_cutout_size
+        if preview_size_px > max_size:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    f"Requested preview size of {preview_size_px} px exceeds the maximum preview size "
+                    f"for mission '{mission}' ({max_size} px)"
+                ),
+            )
+
+
 async def _wait_for_result(async_result, timeout: float = 15.0, poll_interval: float = 0.2):
     """
     Poll for a Celery task result by repeatedly calling ready() instead of using the
@@ -124,6 +143,10 @@ class CutoutsSyncHandler:
             SizeUnit, Query(description="Units for size/size_y: px (default), s (arcsec), m (arcmin), d (deg)")
         ] = "px",
         include_preview: Annotated[bool, Query(description="Include a JPEG preview of the cutout")] = True,
+        preview_size_px: Annotated[
+            int | None,
+            Query(description="Size of the JPEG preview in pixels; defaults to the cutout's pixel size", ge=1),
+        ] = None,
         job_id: Annotated[str, Query(description="Job ID to generate the cutout for")] = "",
     ) -> CutoutResponse | Response:
         """
@@ -132,6 +155,7 @@ class CutoutsSyncHandler:
 
         size_spec = SizeSpec(x=size, y=size_y, units=units)
         _check_max_cutout_size([filename], size_spec)
+        _check_max_preview_size([filename], preview_size_px)
 
         if not job_id:
             job_id = uuid.uuid4().hex[:8]
@@ -148,6 +172,7 @@ class CutoutsSyncHandler:
                 "size": size_spec.model_dump(),
                 "generate_science": True,
                 "generate_preview": include_preview,
+                "preview_size_px": preview_size_px,
                 "output_dir": output_dir,
                 "mission": "sync",
             },
@@ -188,6 +213,10 @@ class CutoutsSyncHandler:
         units: Annotated[
             SizeUnit, Query(description="Units for size/size_y: px (default), s (arcsec), m (arcmin), d (deg)")
         ] = "px",
+        preview_size_px: Annotated[
+            int | None,
+            Query(description="Size of the JPEG preview in pixels; defaults to the cutout's pixel size", ge=1),
+        ] = None,
         job_id: Annotated[str, Query(description="Job ID to generate the cutout for")] = "",
     ) -> CutoutResponse | Response:
         """
@@ -195,6 +224,7 @@ class CutoutsSyncHandler:
         """
         size_spec = SizeSpec(x=size, y=size_y, units=units)
         _check_max_cutout_size([red, green, blue], size_spec)
+        _check_max_preview_size([red, green, blue], preview_size_px)
 
         if not job_id:
             job_id = uuid.uuid4().hex[:8]
@@ -210,6 +240,7 @@ class CutoutsSyncHandler:
                 "blue": blue,
                 "target": TargetPosition(ra, dec),
                 "size": size_spec.model_dump(),
+                "preview_size_px": preview_size_px,
                 "output_dir": output_dir,
             },
             task_id=f"sync-color-{job_id}-{task_uid}",
