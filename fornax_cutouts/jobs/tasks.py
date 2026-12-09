@@ -894,9 +894,7 @@ def generate_cutout(
         cutout_write_time = time.perf_counter()
 
         if generate_preview:
-            img_fname = cutout_handler.make_preview(
-                temp_output_dir, cutout_prefix, preview_size_px=preview_size_px
-            )
+            img_fname = cutout_handler.make_preview(temp_output_dir, cutout_prefix, preview_size_px=preview_size_px)
         jpg_write_time = time.perf_counter()
 
         if cutout_fname:
