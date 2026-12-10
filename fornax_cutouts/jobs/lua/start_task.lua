@@ -1,17 +1,23 @@
 -- Mark a task started once and, only on insert, move it from queued to executing.
+-- A closed batch is frozen: nothing is recorded and no counter moves.
 --
--- KEYS: 1 = batch task started hash
---       2 = queued count
---       3 = executing count
+-- KEYS: 1 = batch closed marker
+--       2 = batch task started hash
+--       3 = queued count
+--       4 = executing count
 -- ARGV: 1 = batch task id
 --       2 = expire-at unix timestamp
 
-local inserted = redis.call('HSETNX', KEYS[1], ARGV[1], '1')
-redis.call('EXPIREAT', KEYS[1], ARGV[2])
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    return 0
+end
+
+local inserted = redis.call('HSETNX', KEYS[2], ARGV[1], '1')
+redis.call('EXPIREAT', KEYS[2], ARGV[2])
 if inserted == 0 then
     return 0
 end
 
-redis.call('DECR', KEYS[2])
-redis.call('INCR', KEYS[3])
+redis.call('DECR', KEYS[3])
+redis.call('INCR', KEYS[4])
 return 1

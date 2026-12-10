@@ -18,6 +18,7 @@ from fornax_cutouts.jobs.tasks import (
     write_results,
 )
 from fornax_cutouts.models.base import TargetPosition
+from fornax_cutouts.models.cutouts import CutoutResponse
 from fornax_cutouts.sources import cutout_registry
 from fornax_cutouts.utils.units import SizeSpec
 from tests.jobs.helpers import descriptor
@@ -240,9 +241,42 @@ class TestWriteResultsCompletion:
         write_results.run(job_id=job_id, batch_num=1)
 
         assert sync_redis.lrange(keys.pending_tasks, 0, -1) == []
-        assert int(sync_redis.get(keys.executing_task_count)) == 1
         mock_revoke.assert_not_called()
         mock_batch.assert_not_called()
+
+    @patch("fornax_cutouts.jobs.tasks.celery_app.control.revoke")
+    def test_late_finish_during_parquet_write_is_not_double_counted(
+        self, mock_revoke, mock_redis_factory, mock_batch, sync_redis, job_id
+    ):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
+        descriptors = [descriptor(job_id, "a.fits"), descriptor(job_id, "b.fits")]
+        _store_batch_descriptors(sync_redis, job_id, 1, descriptors)
+        sync_redis.set(keys.total_task_count, 2)
+        sync_redis.set(keys.batch_outstanding(1), 2)
+        sync_redis.set(keys.queued_task_count, 2)
+        sync_redis.set(keys.current_batch_num, 1)
+        payload = CutoutResponse(mission="ps1", position=(10.0, 20.0), size_px=(5, 5)).model_dump_json()
+        job.start_task(1, 0)
+        job.start_task(1, 1)
+        job.complete_task(1, 0, payload)
+
+        def finish_late(*args, **kwargs):
+            # Stands in for the in-flight cutout finishing while the Parquet file is written.
+            job.complete_task(1, 1, payload)
+
+        with patch("fornax_cutouts.jobs.tasks.CutoutResults") as mock_writer:
+            mock_writer.return_value.add_results.side_effect = finish_late
+            write_results.run(job_id=job_id, batch_num=1)
+
+        assert len(mock_writer.return_value.add_results.call_args.kwargs["results"]) == 1
+
+        pending = [json.loads(raw) for raw in sync_redis.lrange(keys.pending_tasks, 0, -1)]
+        assert pending == [descriptors[1]]
+        assert int(sync_redis.get(keys.completed_task_count)) == 1
+        assert int(sync_redis.get(keys.executing_task_count)) == 0
+        mock_batch.assert_called_once()
 
     def test_completes_job_when_counts_match(self, mock_redis_factory, mock_batch, sync_redis, job_id):
         mock_redis_factory.return_value = sync_redis
@@ -287,6 +321,8 @@ class TestWriteResultsCompletion:
         sync_redis.set(keys.total_task_count, 2)
         sync_redis.set(keys.completed_task_count, 1)
         sync_redis.set(keys.executing_task_count, 1)
+        # A later batch owns the in-flight work, so this write is stale and must leave the counters alone.
+        sync_redis.set(keys.current_batch_num, 2)
         sync_redis.hset(keys.batch_results(1), "0", "null")
         sync_redis.json().set(keys.uws, "$.phase", ExecutionPhase.EXECUTING)
 
@@ -298,6 +334,47 @@ class TestWriteResultsCompletion:
         assert "error_summary" not in uws
         assert sync_redis.lrange(keys.pending_tasks, 0, -1) == []
         assert int(sync_redis.get(keys.executing_task_count)) == 1
+        mock_batch.assert_not_called()
+
+    def test_stale_inflight_counts_are_reset_and_job_completes(
+        self, mock_redis_factory, mock_batch, sync_redis, job_id
+    ):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        _store_batch_descriptors(sync_redis, job_id, 1, [descriptor(job_id, "a.fits")])
+        sync_redis.set(keys.total_task_count, 1)
+        sync_redis.set(keys.completed_task_count, 1)
+        sync_redis.set(keys.executing_task_count, 1)
+        sync_redis.set(keys.queued_task_count, 2)
+        sync_redis.set(keys.current_batch_num, 1)
+        sync_redis.hset(keys.batch_results(1), "0", "null")
+        sync_redis.json().set(keys.uws, "$.phase", ExecutionPhase.EXECUTING)
+
+        write_results.run(job_id=job_id, batch_num=1)
+
+        assert sync_redis.json().get(keys.uws)["phase"] == ExecutionPhase.COMPLETED
+        assert int(sync_redis.get(keys.executing_task_count)) == 0
+        assert int(sync_redis.get(keys.queued_task_count)) == 0
+        mock_batch.assert_not_called()
+
+    def test_stale_inflight_counts_do_not_hide_missing_results(
+        self, mock_redis_factory, mock_batch, sync_redis, job_id
+    ):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        _store_batch_descriptors(sync_redis, job_id, 1, [descriptor(job_id, "a.fits")])
+        sync_redis.set(keys.total_task_count, 2)
+        sync_redis.set(keys.completed_task_count, 1)
+        sync_redis.set(keys.executing_task_count, 1)
+        sync_redis.set(keys.current_batch_num, 1)
+        sync_redis.hset(keys.batch_results(1), "0", "null")
+        sync_redis.json().set(keys.uws, "$.phase", ExecutionPhase.EXECUTING)
+
+        write_results.run(job_id=job_id, batch_num=1)
+
+        uws = sync_redis.json().get(keys.uws)
+        assert uws["phase"] == ExecutionPhase.ERROR
+        assert int(sync_redis.get(keys.executing_task_count)) == 0
         mock_batch.assert_not_called()
 
 

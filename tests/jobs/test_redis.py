@@ -265,6 +265,55 @@ class TestSyncRedisCutoutJobTaskOperations:
         assert job.get_batch_outstanding(1) == 1
 
 
+class TestClosedBatch:
+    def test_finish_after_close_is_dropped_without_moving_counters(self, sync_redis, job_id):
+        job = _prepare_batch(sync_redis, job_id, 2)
+        keys = RedisKeys(job_id)
+        job.start_task(1, 0)
+
+        job.close_batch(1)
+
+        assert job.batch_is_closed(1) is True
+        assert job.complete_task(1, 0, '{"mission": "ps1"}') == 2
+        assert job.get_batch_results(1) == {}
+        assert int(sync_redis.get(keys.completed_task_count)) == 0
+        assert int(sync_redis.get(keys.executing_task_count)) == 1
+        assert job.get_batch_outstanding(1) == 2
+
+    def test_failed_and_skipped_after_close_are_dropped(self, sync_redis, job_id):
+        job = _prepare_batch(sync_redis, job_id, 2)
+        keys = RedisKeys(job_id)
+        job.start_task(1, 0)
+        job.start_task(1, 1)
+        job.close_batch(1)
+
+        job.skip_task(1, 0)
+        job.fail_task(1, 1, descriptor(job_id, "b.fits"), "cutout failed")
+
+        assert int(sync_redis.get(keys.skipped_task_count)) == 0
+        assert sync_redis.llen(keys.failed_tasks) == 0
+        assert int(sync_redis.get(keys.executing_task_count)) == 2
+
+    def test_start_after_close_does_not_move_counters(self, sync_redis, job_id):
+        job = _prepare_batch(sync_redis, job_id, 1)
+        keys = RedisKeys(job_id)
+
+        job.close_batch(1)
+
+        assert job.start_task(1, 0) is False
+        assert int(sync_redis.get(keys.queued_task_count)) == 1
+        assert int(sync_redis.get(keys.executing_task_count)) == 0
+
+    def test_close_marker_survives_batch_cleanup(self, sync_redis, job_id):
+        job = _prepare_batch(sync_redis, job_id, 1)
+        job.close_batch(1)
+
+        job.delete_batch_keys(1)
+
+        assert job.batch_is_closed(1) is True
+        assert 0 < sync_redis.ttl(RedisKeys(job_id).batch_closed(1)) <= CONFIG.async_ttl
+
+
 class _OmitFollowUpPipelines:
     """Run the first pipeline and drop every later one, as if the worker died between them."""
 

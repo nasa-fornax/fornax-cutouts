@@ -454,11 +454,10 @@ def _requeue_batch_tasks_missing_results(
 ) -> int:
     """Revoke cutouts that missed this results write and push them back to pending.
 
-    ``arrived_increment_ids`` is the set of increment ids present when the batch hash
-    was read. A result that lands after that read was not persisted, so the descriptor
-    is still requeued. The queued or executing counter is decremented only when the
-    result is still absent and that counter is still positive. A late finish has
-    already moved its counter.
+    The batch must already be closed, so ``arrived_increment_ids`` (read after the close)
+    is final: a late finish is dropped by ``claim_finish.lua`` and cannot be counted a
+    second time once its descriptor is requeued. The queued or executing counter is
+    decremented for each requeued cutout, guarded against going negative.
     """
     job_status = r.get_job_result_status()
     executing_tasks = job_status["executing_jobs"]
@@ -477,12 +476,11 @@ def _requeue_batch_tasks_missing_results(
             ),
             terminate=True,
         )
-        if not r.batch_result_hexists(batch_num, increment_id):
-            if r.batch_task_was_started(batch_num, increment_id):
-                if executing_tasks > 0:
-                    executing_tasks = r.decrement_executing_task_count()
-            elif queued_tasks > 0:
-                queued_tasks = r.decrement_queued_task_count()
+        if r.batch_task_was_started(batch_num, increment_id):
+            if executing_tasks > 0:
+                executing_tasks = r.decrement_executing_task_count()
+        elif queued_tasks > 0:
+            queued_tasks = r.decrement_queued_task_count()
         stranded.append(descriptor)
 
     if stranded:
@@ -498,7 +496,9 @@ def _requeue_batch_tasks_missing_results(
 )
 def write_results(self: Task, job_id: str, batch_num: int):
     """
-    Batch result writer: collects completed cutout results and writes them to AsyncCutoutResults.
+    Batch result writer: closes the batch, collects completed cutout results and writes them to
+    AsyncCutoutResults. Closing first freezes the batch, so cutouts finishing later are dropped
+    rather than counted.
     Cutouts with no result in this write, including ones still queued or executing, are revoked
     and pushed back onto the pending list. Checks if the job is complete, and if not, schedules
     the next batch.
@@ -512,6 +512,9 @@ def write_results(self: Task, job_id: str, batch_num: int):
 
     try:
         owner_id = r.get_job_owner_id()
+        # Close first so the results read below is final. Later finishes are dropped
+        # instead of being counted for a cutout that gets requeued.
+        r.close_batch(batch_num)
         results = r.get_batch_results(batch_num)
 
         cutout_results = []
@@ -550,6 +553,25 @@ def write_results(self: Task, job_id: str, batch_num: int):
             )
 
         job_status = r.get_job_result_status()
+        stale_inflight = job_status["queued_jobs"] + job_status["executing_jobs"]
+        if job_status["pending_jobs"] <= 0 and stale_inflight > 0 and r.get_current_batch_num() <= batch_num:
+            # Batches run serially and this batch is the latest, with every unfinished cutout requeued
+            # or recorded. Nothing can still be in flight and nothing would wake the job again, so the
+            # counters have drifted. Repair them so the job completes or fails instead of hanging.
+            logger.warning(
+                f"Job {job_id} write results {batch_num}: resetting stale in-flight counters "
+                f"(queued={job_status['queued_jobs']}, executing={job_status['executing_jobs']}).",
+                extra={
+                    "event": "stale_inflight_counts_reset",
+                    "job_id": job_id,
+                    "owner_id": owner_id,
+                    "batch_num": batch_num,
+                    "job_status": job_status,
+                },
+            )
+            r.reset_inflight_task_counts()
+            job_status = r.get_job_result_status()
+
         pending_tasks = job_status["pending_jobs"]
         queued_tasks = job_status["queued_jobs"]
         executing_tasks = job_status["executing_jobs"]
@@ -1267,6 +1289,18 @@ def execute_cutout(
             )
             if r.get_batch_outstanding(batch_num) <= 0:
                 _enqueue_write_results(job_id, batch_num)
+            return None
+        if r.batch_is_closed(batch_num):
+            logger.info(
+                f"Job {job_id} batch {batch_num} is closed, skipping cutout: increment={increment_id}",
+                extra={
+                    "event": "cutout_batch_closed_skipped",
+                    "job_id": job_id,
+                    "owner_id": owner_id,
+                    "batch_num": batch_num,
+                    "increment_id": increment_id,
+                },
+            )
             return None
         r.start_task(batch_num, increment_id)
 

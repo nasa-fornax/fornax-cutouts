@@ -123,6 +123,10 @@ class RedisKeys:
     def batch_started(self, batch_num: int) -> str:
         return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:batch:{batch_num}:started"
 
+    def batch_closed(self, batch_num: int) -> str:
+        """Marker that freezes a batch. Deliberately absent from ``batch_keys`` so cleanup keeps it."""
+        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:batch:{batch_num}:closed"
+
     @property
     def job_keys(self) -> list[str]:
         return [
@@ -871,6 +875,27 @@ class SyncRedisCutoutJob:
         """
         return self.__redis_client.incr(self.__keys.current_batch_num)
 
+    def get_current_batch_num(self) -> int:
+        """
+        Return the most recently scheduled batch number for this job.
+
+        Returns:
+            int: Current batch number (``0`` when unset).
+        """
+        raw = self.__redis_client.get(self.__keys.current_batch_num)
+        return int(raw) if raw is not None else 0
+
+    def reset_inflight_task_counts(self) -> None:
+        """
+        Zero the queued and executing counters for this job.
+
+        Only valid when no batch can be in flight, as a repair for drifted counters.
+        """
+        with self.__redis_client.pipeline() as pipe:
+            pipe.set(self.__keys.queued_task_count, 0, keepttl=True)
+            pipe.set(self.__keys.executing_task_count, 0, keepttl=True)
+            pipe.execute()
+
     def decrement_queued_task_count(self, amount: int = 1) -> int:
         """
         Decrement the queued-task counter by ``amount``.
@@ -968,6 +993,31 @@ class SyncRedisCutoutJob:
             return []
         return json.loads(raw)
 
+    def close_batch(self, batch_num: int) -> None:
+        """
+        Freeze a batch so late task starts and finishes no longer record or move counters.
+
+        The marker is checked inside the start and finish scripts, so once this returns the
+        batch results and started hashes are final. The marker outlives ``delete_batch_keys``
+        and expires with the job.
+
+        Args:
+            batch_num (int): Batch identifier within this job.
+        """
+        self.__redis_client.set(self.__keys.batch_closed(batch_num), "1", exat=int(self.__get_destruction_ts()))
+
+    def batch_is_closed(self, batch_num: int) -> bool:
+        """
+        Check if a batch has been closed by ``close_batch``.
+
+        Args:
+            batch_num (int): Batch identifier within this job.
+
+        Returns:
+            bool: True if the batch is closed.
+        """
+        return bool(self.__redis_client.exists(self.__keys.batch_closed(batch_num)))
+
     def batch_result_hexists(self, batch_num: int, increment_id: int) -> bool:
         """
         Check if a result exists for a specific task in the batch.
@@ -1013,17 +1063,19 @@ class SyncRedisCutoutJob:
         Mark a task as started and move it from queued to executing.
 
         The started-hash insert and the counter move are one Redis script. A redelivered
-        task does not move the counters again.
+        task does not move the counters again. A closed batch records nothing.
 
         Args:
             batch_num (int): Batch identifier within this job.
             increment_id (int): Task index within the batch.
 
         Returns:
-            bool: True when this call recorded the start, False when it was already started.
+            bool: True when this call recorded the start, False when it was already started
+            or the batch is closed.
         """
         inserted = self.__start_task_script(
             keys=[
+                self.__keys.batch_closed(batch_num),
                 self.__keys.batch_started(batch_num),
                 self.__keys.queued_task_count,
                 self.__keys.executing_task_count,
@@ -1047,9 +1099,11 @@ class SyncRedisCutoutJob:
 
         Returns:
             tuple[bool, int]: Whether this call inserted the result, and the outstanding
-            count afterward. A duplicate insert leaves the counters unchanged.
+            count afterward. A duplicate insert, or an insert into a closed batch, leaves
+            the counters unchanged.
         """
         keys = [
+            self.__keys.batch_closed(batch_num),
             self.__keys.batch_results(batch_num),
             self.__keys.batch_outstanding(batch_num),
             self.__keys.executing_task_count,
