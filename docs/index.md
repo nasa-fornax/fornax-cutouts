@@ -108,7 +108,7 @@ Individual cutout tasks within a job run in parallel. Each task records its resu
 
 ## Celery task pipeline
 
-On submission, the API enqueues **`schedule_job`**, which validates parameters, materializes per-cutout **descriptors** in Redis, and starts **`batch_cutouts`**. Each `batch_cutouts` run dispatches parallel **`execute_cutout`** workers (queue `cutouts`). When the batch's Redis outstanding counter reaches zero, or when `batch_watchdog` finds the batch still outstanding, **`write_results`** (queue `high_mem`) appends the results that arrived to Parquet, requeues cutouts that missed that write, and either schedules the next batch or marks the job complete. See [Celery tasks and the async pipeline](celery-tasks.md) for task tables, queue notes, and dependency diagrams.
+On submission, the API enqueues **`schedule_job`**, which validates parameters, materializes per-cutout **descriptors** in Redis, and starts **`batch_cutouts`**. Each `batch_cutouts` run dispatches parallel **`execute_cutout`** workers (queue `cutouts`, or `high_mem` for large cutouts). When the batch's Redis outstanding counter reaches zero, or when `batch_watchdog` finds the batch still outstanding, **`write_results`** (queue `high_mem`) appends the results that arrived to Parquet, requeues cutouts that missed that write, and either schedules the next batch or marks the job complete. See [Celery tasks and the async pipeline](celery-tasks.md) for task tables, queue notes, and dependency diagrams.
 
 ---
 
