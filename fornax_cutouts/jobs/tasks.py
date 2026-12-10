@@ -159,38 +159,35 @@ def schedule_job(
 
     total_jobs = 0
     mission_cutout_counts: defaultdict[str, int] = defaultdict(int)
+    unsupported_errors: list[UnsupportedParameterError] = []
 
     # Scan the job positions from the Redis list in batches and build the cutout descriptors.
     for positions in r.scan_job_positions():
         resolved_positions, _ = resolve_positions(positions)
 
-        try:
-            target_fnames = cutout_registry.get_target_filenames(
-                position=resolved_positions,
-                mission_params=valid_mission_params,
-            )
-        except UnsupportedParameterError as exc:
-            limiter.reconcile(
-                identity=cutout_limit_identity,
-                job_id=job_id,
-                actual=0,
-                cutout_limit=cutout_limit_max,
-                window_seconds=cutout_limit_window_seconds,
-            )
-            # Count already-pushed tasks so fail_job's decrement of the global metric balances.
-            r.increment_total_pending_tasks(total_jobs)
-            r.fail_job(str(exc), ErrorType.FATAL)
-            logger.warning(
-                f"Job {job_id} failed: {exc}",
-                extra={
-                    "event": "job_failed_unsupported_parameter",
-                    "job_id": job_id,
-                    "owner_id": owner_id,
-                    "parameter": exc.parameter,
-                    "mission": exc.mission,
-                },
-            )
-            return
+        # A mission that rejects its parameters is droppedand the rest of the job continues.
+        target_fnames = []
+        for mission in list(valid_mission_params):
+            try:
+                target_fnames.extend(
+                    cutout_registry.get_target_filenames(
+                        position=resolved_positions,
+                        mission_params={mission: valid_mission_params[mission]},
+                    )
+                )
+            except UnsupportedParameterError as exc:
+                del valid_mission_params[mission]
+                unsupported_errors.append(exc)
+                logger.warning(
+                    f"Mission {mission!r} dropped from job {job_id}: {exc}",
+                    extra={
+                        "event": "mission_unsupported_parameter",
+                        "job_id": job_id,
+                        "owner_id": owner_id,
+                        "mission": mission,
+                        "parameter": exc.parameter,
+                    },
+                )
 
         descriptors = []
         for target_fname in target_fnames:
@@ -225,6 +222,19 @@ def schedule_job(
             window_seconds=cutout_limit_window_seconds,
             limit_hit_info=limit_hit_info,
         )
+        # Every requested mission rejected its parameters.
+        if unsupported_errors and not valid_mission_params:
+            r.fail_job("; ".join(str(exc) for exc in unsupported_errors), ErrorType.FATAL)
+            logger.warning(
+                f"Job {job_id} failed: all missions have unsupported parameters",
+                extra={
+                    "event": "job_failed_unsupported_parameter",
+                    "job_id": job_id,
+                    "owner_id": owner_id,
+                    "missions": [exc.mission for exc in unsupported_errors],
+                },
+            )
+            return
         r.start_job()
         r.complete_job()
         gc.collect()  # force garbage collection to free up memory
