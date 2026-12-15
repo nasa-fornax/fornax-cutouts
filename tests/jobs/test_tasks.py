@@ -187,6 +187,7 @@ class TestExecuteCutoutErrorHandling:
     def test_async_invalid_query_skips_and_returns_none(self, mock_job_cls, _mock_redis, mock_generate):
         mock_job = MagicMock()
         mock_job.batch_result_hexists.return_value = False
+        mock_job.batch_is_closed.return_value = False
         mock_job.skip_task.return_value = 1
         mock_job_cls.return_value = mock_job
         mock_generate.side_effect = astrocut.exceptions.InvalidQueryError("Cutout contains no data")
@@ -201,6 +202,7 @@ class TestExecuteCutoutErrorHandling:
     def test_async_source_resolution_error_fails_and_returns_none(self, mock_job_cls, _mock_redis, mock_generate):
         mock_job = MagicMock()
         mock_job.batch_result_hexists.return_value = False
+        mock_job.batch_is_closed.return_value = False
         mock_job.fail_task.return_value = 1
         mock_job_cls.return_value = mock_job
         mock_generate.side_effect = SourceFileResolutionException("s3://bucket/image.asdf")
@@ -215,6 +217,7 @@ class TestExecuteCutoutErrorHandling:
     def test_async_unexpected_error_fails_and_returns_none(self, mock_job_cls, _mock_redis, mock_generate):
         mock_job = MagicMock()
         mock_job.batch_result_hexists.return_value = False
+        mock_job.batch_is_closed.return_value = False
         mock_job.fail_task.return_value = 1
         mock_job_cls.return_value = mock_job
         mock_generate.side_effect = RuntimeError("boom")
