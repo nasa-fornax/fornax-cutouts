@@ -84,20 +84,10 @@ async def unsupported_parameter_handler(_request: Request, exc: UnsupportedParam
     )
 
 
-# Translate expected sync worker/polling failures into HTTP responses; unexpected exceptions intentionally remain
-# unhandled 500s so internal details are not exposed. (health_check catches TimeoutError locally.)
 @main_app.exception_handler(SourceFileResolutionException)
 async def source_file_resolution_handler(_request: Request, exc: SourceFileResolutionException) -> JSONResponse:
     return JSONResponse(
         status_code=status.HTTP_404_NOT_FOUND,
-        content={"detail": str(exc)},
-    )
-
-
-@main_app.exception_handler(TimeoutError)
-async def timeout_error_handler(_request: Request, exc: TimeoutError) -> JSONResponse:
-    return JSONResponse(
-        status_code=status.HTTP_504_GATEWAY_TIMEOUT,
         content={"detail": str(exc)},
     )
 
