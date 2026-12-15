@@ -18,6 +18,7 @@ from fornax_cutouts.utils.exceptions import (
     CutoutJobNotFoundError,
     CutoutLimitExceededError,
     SourceFileResolutionException,
+    UnsupportedParameterError,
 )
 from fornax_cutouts.utils.logging import get_logger, setup_api_logging
 from fornax_cutouts.utils.middleware import RequestLoggingMiddleware
@@ -72,6 +73,14 @@ async def cutout_limit_exceeded_handler(_request: Request, exc: CutoutLimitExcee
         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
         content={"detail": str(exc)},
         headers={"Retry-After": str(exc.retry_after)},
+    )
+
+
+@main_app.exception_handler(UnsupportedParameterError)
+async def unsupported_parameter_handler(_request: Request, exc: UnsupportedParameterError) -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        content={"detail": str(exc)},
     )
 
 

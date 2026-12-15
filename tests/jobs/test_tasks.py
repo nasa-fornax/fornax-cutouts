@@ -9,11 +9,14 @@ import astrocut.exceptions
 import pytest
 from celery import Celery
 from celery.backends.base import Backend
+from vo_models.uws.types import ErrorType, ExecutionPhase
 
-from fornax_cutouts.jobs.redis import TOTAL_PENDING_TASKS_KEY, RedisKeys, SyncRedisCutoutJob
-from fornax_cutouts.jobs.tasks import batch_watchdog, execute_color_preview, execute_cutout
+from fornax_cutouts.jobs.redis import TOTAL_PENDING_TASKS_KEY, AsyncRedisCutoutJob, RedisKeys, SyncRedisCutoutJob
+from fornax_cutouts.jobs.tasks import batch_watchdog, execute_color_preview, execute_cutout, schedule_job
 from fornax_cutouts.models.base import TargetPosition
-from fornax_cutouts.utils.exceptions import SourceFileResolutionException
+from fornax_cutouts.models.cutouts import FilenameLookupResponse, FilenameWithMetadata
+from fornax_cutouts.sources import AbstractMissionSource, MissionMetadata, cutout_registry
+from fornax_cutouts.utils.exceptions import SourceFileResolutionException, UnsupportedParameterError
 from fornax_cutouts.utils.units import SizeSpec
 from tests.jobs.helpers import descriptor
 
@@ -82,6 +85,67 @@ class TestBatchWatchdog:
             kwargs={"job_id": job_id, "batch_num": 1},
             task_id=f"write_results-{job_id}-1",
         )
+
+
+class _UnsupportedFilterSource(AbstractMissionSource):
+    metadata = MissionMetadata(name="unsupported", pixel_size=1.0, max_cutout_size=1000, filter=["g"], survey=[])
+
+    def get_filenames(self, position, filter=None, **kwargs):
+        raise UnsupportedParameterError("filter", reason="'g' is not available", mission="unsupported")
+
+
+class _SupportedSource(AbstractMissionSource):
+    metadata = MissionMetadata(name="supported", pixel_size=1.0, max_cutout_size=1000, filter=["r"], survey=[])
+
+    def get_filenames(self, position, filter=None, **kwargs):
+        return [
+            FilenameLookupResponse(
+                mission="supported",
+                target=target,
+                filenames=[FilenameWithMetadata(filename="supported.fits")],
+            )
+            for target in position
+        ]
+
+
+@pytest.fixture
+def unsupported_source():
+    snapshot = dict(cutout_registry._SOURCES)
+    cutout_registry._SOURCES["unsupported"] = _UnsupportedFilterSource()
+    cutout_registry._SOURCES["supported"] = _SupportedSource()
+    yield
+    cutout_registry._SOURCES.clear()
+    cutout_registry._SOURCES.update(snapshot)
+
+
+@pytest.fixture
+async def unsupported_job_id(async_redis):
+    job_id = "unsupported1"
+    job = AsyncRedisCutoutJob(redis_client=async_redis, job_id=job_id)
+    await job.create_job(
+        parameters={"position": ["10.0, 20.0"], "size": 256, "unsupported": {"filter": ["g"]}},
+    )
+    return job_id
+
+
+@patch("fornax_cutouts.jobs.tasks.batch_cutouts")
+@patch("fornax_cutouts.jobs.tasks.redis_client_factory")
+def test_schedule_job_fails_when_every_mission_has_unsupported_parameter(
+    mock_redis_factory, mock_batch_cutouts, sync_redis, unsupported_source, unsupported_job_id
+):
+    mock_redis_factory.return_value = sync_redis
+
+    schedule_job.run(job_id=unsupported_job_id)
+
+    job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=unsupported_job_id)
+    assert job.get_job_phase() == ExecutionPhase.ERROR
+    error_summary = sync_redis.json().get(RedisKeys(unsupported_job_id).uws, "$.error_summary")[0]
+    assert error_summary["message"] == (
+        "Parameter 'filter' is not supported by mission 'unsupported': 'g' is not available"
+    )
+    assert error_summary["type"] == ErrorType.FATAL
+    assert sync_redis.llen(RedisKeys(unsupported_job_id).pending_tasks) == 0
+    mock_batch_cutouts.apply_async.assert_not_called()
 
 
 def _execute_cutout_kwargs(*, batch_num: int) -> dict:
@@ -198,3 +262,34 @@ def test_source_file_resolution_exception_celery_roundtrip():
     assert isinstance(reconstructed, SourceFileResolutionException)
     assert reconstructed.source_file == "s3://bucket/missing.fits"
     assert str(reconstructed) == "Source file s3://bucket/missing.fits could not be resolved"
+
+
+@pytest.fixture
+async def mixed_job_id(async_redis):
+    job_id = "mixed1"
+    job = AsyncRedisCutoutJob(redis_client=async_redis, job_id=job_id)
+    await job.create_job(
+        parameters={
+            "position": ["10.0, 20.0"],
+            "size": 256,
+            "unsupported": {"filter": ["g"]},
+            "supported": {"filter": ["r"]},
+        },
+    )
+    return job_id
+
+
+@patch("fornax_cutouts.jobs.tasks.batch_cutouts")
+@patch("fornax_cutouts.jobs.tasks.redis_client_factory")
+def test_schedule_job_drops_mission_with_unsupported_parameter(
+    mock_redis_factory, mock_batch_cutouts, sync_redis, unsupported_source, mixed_job_id
+):
+    mock_redis_factory.return_value = sync_redis
+
+    schedule_job.run(job_id=mixed_job_id)
+
+    job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=mixed_job_id)
+    assert job.get_job_phase() != ExecutionPhase.ERROR
+    pending = [json.loads(raw) for raw in sync_redis.lrange(RedisKeys(mixed_job_id).pending_tasks, 0, -1)]
+    assert [task["mission"] for task in pending] == ["supported"]
+    mock_batch_cutouts.apply_async.assert_called_once()

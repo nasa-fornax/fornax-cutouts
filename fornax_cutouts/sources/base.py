@@ -88,7 +88,14 @@ class AbstractMissionSource(ABC):
         position: TargetPosition | Positions,
         filter: str | list[str],
         **kwargs,
-    ) -> list[FilenameLookupResponse]: ...
+    ) -> list[FilenameLookupResponse]:
+        """Return the files to cut for ``position``.
+
+        ``**kwargs`` are the mission-specific extras from the request body.
+
+        Raises:
+            UnsupportedParameterError: If a parameter or value cannot be served.
+        """
 
     def get_count(
         self,
@@ -99,6 +106,9 @@ class AbstractMissionSource(ABC):
         """Count matching files. Override when a cheaper query exists.
 
         ``**kwargs`` are the mission-specific extras from the request body.
+
+        Raises:
+            UnsupportedParameterError: If a parameter or value cannot be served.
         """
         results = self.get_filenames(position, filter, **kwargs)
         return sum(len(result.filenames) for result in results)
