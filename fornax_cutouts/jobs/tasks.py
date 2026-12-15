@@ -1378,7 +1378,8 @@ def execute_cutout(
             f"Job {job_id} cutout skipped (cutout has no data): mission='{mission}' source='{source_file}'",
             extra={"event": "cutout_skipped"} | cutout_kwargs_dumped,
         )
-    except SourceFileResolutionException as e:
+
+    except Exception as e:  # record any failure
         if is_async:
             remaining = r.fail_task(
                 batch_num=batch_num,
@@ -1387,9 +1388,12 @@ def execute_cutout(
                 error_message=str(e),
             )
 
-        # For failures, log as a warning with the exception details and extra context. Use event = cutout_failed.
+        message = f"Job {job_id} cutout failed: {e!r}"
+        if isinstance(e, SourceFileResolutionException):
+            message = f"Job {job_id} cutout failed (source file could not be resolved): mission='{mission}' source='{source_file}'"
+
         logger.warning(
-            f"Job {job_id} cutout failed (source file could not be resolved): mission='{mission}' source='{source_file}'",
+            message,
             extra={
                 "event": "cutout_failed",
                 "error": e.__repr__(),
@@ -1400,27 +1404,6 @@ def execute_cutout(
         )
         # Only reraise for sync callers so FastAPI handlers see the exception (None is reserved for empty 204 cutouts).
         # Async failures are already recorded in Redis via fail_task and no API caller awaits the task result.
-        if not is_async:
-            raise
-    except Exception as e:  # record any failure
-        if is_async:
-            remaining = r.fail_task(
-                batch_num=batch_num,
-                increment_id=increment_id,
-                task_kwargs=task_kwargs,
-                error_message=str(e),
-            )
-
-        logger.warning(
-            f"Job {job_id} cutout failed: {e!r}",
-            extra={
-                "event": "cutout_failed",
-                "error": e.__repr__(),
-                "error_type": type(e).__name__,
-            }
-            | cutout_kwargs_dumped,
-            exc_info=True,
-        )
         if not is_async:
             raise
 
