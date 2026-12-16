@@ -49,13 +49,22 @@ def _public_cutout_urls(ret: CutoutResponse) -> CutoutResponse:
     return ret
 
 
-def _check_max_cutout_size(source_files: list[str], size: SizeSpec) -> None:
-    """Raise a 422 if ``size`` exceeds the max cutout size of any mission inferred from ``source_files``."""
+def _check_max_cutout_and_preview_size(source_files: list[str], size: SizeSpec, preview_size_px: int | None) -> None:
+    """Raise a 422 if either the cutout size or preview size exceeds the max cutout size of any mission inferred from ``source_files``."""
+
+    mission_max_sizes: dict[str, int] = {}
+
+    # get a list of the missions, and their max cutout sizes
     for source_file in source_files:
         mission = cutout_registry.infer_mission(source_file)
         if mission is None:
             continue
-        max_size = cutout_registry.get_mission(mission).metadata.max_cutout_size
+        if mission not in mission_max_sizes:
+            mission_max_sizes[mission] = cutout_registry.get_mission(mission).metadata.max_cutout_size
+
+    # check if the requested cutout size exceeds the max cutout size for any mission
+    # or if the requested preview size exceeds the max cutout size for any mission
+    for mission, max_size in mission_max_sizes.items():
         x_px, y_px = cutout_registry.resolve_size_px(mission, size)
         if x_px > max_size or y_px > max_size:
             raise HTTPException(
@@ -66,17 +75,7 @@ def _check_max_cutout_size(source_files: list[str], size: SizeSpec) -> None:
                 ),
             )
 
-
-def _check_max_preview_size(source_files: list[str], preview_size_px: int | None) -> None:
-    """Raise a 422 if ``preview_size_px`` exceeds the max cutout size of any mission inferred from ``source_files``."""
-    if preview_size_px is None:
-        return
-    for source_file in source_files:
-        mission = cutout_registry.infer_mission(source_file)
-        if mission is None:
-            continue
-        max_size = cutout_registry.get_mission(mission).metadata.max_cutout_size
-        if preview_size_px > max_size:
+        if preview_size_px is not None and preview_size_px > max_size:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=(
@@ -154,8 +153,7 @@ class CutoutsSyncHandler:
         """
 
         size_spec = SizeSpec(x=size, y=size_y, units=units)
-        _check_max_cutout_size([filename], size_spec)
-        _check_max_preview_size([filename], preview_size_px)
+        _check_max_cutout_and_preview_size([filename], size_spec, preview_size_px)
 
         if not job_id:
             job_id = uuid.uuid4().hex[:8]
@@ -223,8 +221,7 @@ class CutoutsSyncHandler:
         Generate a color JPEG preview of a cutout
         """
         size_spec = SizeSpec(x=size, y=size_y, units=units)
-        _check_max_cutout_size([red, green, blue], size_spec)
-        _check_max_preview_size([red, green, blue], preview_size_px)
+        _check_max_cutout_and_preview_size([red, green, blue], size_spec, preview_size_px)
 
         if not job_id:
             job_id = uuid.uuid4().hex[:8]
