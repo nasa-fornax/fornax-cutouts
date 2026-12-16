@@ -639,6 +639,20 @@ class CutoutHandler:
     def get_size_px(self) -> tuple[int, int]:
         """Return the (x, y) pixel size of the first cutout, as produced by astrocut."""
 
+    def _preview_fname(self, output_dir: str, stem: str, suffix: str = "") -> str:
+        """Build a preview filename in astrocut's ``write_as_img`` format."""
+        ny, nx = (str(s).replace(" ", "") for s in self.cutout._cutout_size)
+        ra, dec = self.coordinate.ra.deg, self.coordinate.dec.deg
+        return Path(output_dir, f"{stem}_{ra:.7f}_{dec:.7f}_{ny}-x-{nx}_astrocut{suffix}.jpg").as_posix()
+
+    def _write_preview(self, img: Image.Image, img_fname: str) -> str:
+        """Write the preview image to ``img_fname``."""
+
+        Path(img_fname).parent.mkdir(parents=True, exist_ok=True)
+        if not self.cutout._save_img_to_file(img, img_fname):
+            raise OSError(f"Failed to write preview image {img_fname}")
+        return img_fname
+
 
 class FITSCutoutHandler(CutoutHandler):
     """
@@ -679,18 +693,22 @@ class FITSCutoutHandler(CutoutHandler):
     ) -> str:
         if self.cutout is None:
             self._make_cutout()
-        img_fname = self.cutout.write_as_img(
-            output_dir=output_dir,
-            cutout_prefix=cutout_prefix,
+        img = self.cutout.get_image_cutouts(
             colorize=colorize,
             stretch=STRETCH,
             minmax_percent=MINMAX_PERCENT,
-        )
-        if isinstance(img_fname, list):
-            img_fname = img_fname[0]
+        )[0]
+        # Match astrocut's write_as_img naming
+        if colorize:
+            img_fname = self._preview_fname(output_dir, cutout_prefix)
+        else:
+            stem = Path(next(iter(self.cutout.cutouts_by_file))).stem
+            img_fname = self._preview_fname(output_dir, stem, suffix="_0")
+
         if preview_size_px is not None:
-            resize_preview(img_fname, preview_size_px)
-        return img_fname
+            img = resize_preview(img, preview_size_px)
+
+        return self._write_preview(img, img_fname)
 
     def get_size_px(self) -> tuple[int, int]:
         if self.cutout is None:
@@ -736,16 +754,20 @@ class ASDFCutoutHandler(CutoutHandler):
         if self.cutout is None:
             self._make_cutout()
 
-        img_fname = self.cutout.write_as_img(
-            output_dir=output_dir,
-            cutout_prefix=cutout_prefix,
-            colorize=colorize,
-            stretch=STRETCH,
-            minmax_percent=MINMAX_PERCENT,
-        )[0]
+        file, _, img = next(
+            self.cutout.iter_image_cutouts(
+                colorize=colorize,
+                stretch=STRETCH,
+                minmax_percent=MINMAX_PERCENT,
+            )
+        )
+
         if preview_size_px is not None:
-            resize_preview(img_fname, preview_size_px)
-        return img_fname
+            img = resize_preview(img, preview_size_px)
+
+        # Match astrocut's write_as_img naming
+        img_fname = self._preview_fname(output_dir, cutout_prefix if colorize else Path(file).stem)
+        return self._write_preview(img, img_fname)
 
     def get_size_px(self) -> tuple[int, int]:
         if self.cutout is None:
@@ -756,19 +778,18 @@ class ASDFCutoutHandler(CutoutHandler):
         return (nx, ny)
 
 
-def resize_preview(img_fname: str, preview_size_px: int) -> None:
-    """Resize a preview image so its longest side is ``preview_size_px``."""
-    with Image.open(img_fname) as img:
-        width, height = img.size
-        scale = preview_size_px / max(width, height)
-        if scale == 1:
-            return
-        new_size = (max(1, round(width * scale)), max(1, round(height * scale)))
+def resize_preview(img: Image.Image, preview_size_px: int) -> Image.Image:
+    """Return a preview image resized so its longest side is ``preview_size_px``."""
+    width, height = img.size
+    scale = preview_size_px / max(width, height)
+    if scale == 1:
+        return img
+    new_size = (max(1, round(width * scale)), max(1, round(height * scale)))
 
-        # Use nearest-neighbor going up so the individual pixels remain clear
-        resample = Image.Resampling.NEAREST if scale > 1 else Image.Resampling.LANCZOS
-        resized = img.resize(new_size, resample)
-    resized.save(img_fname)
+    # Use nearest-neighbor going up so the individual pixels remain clear
+    resample = Image.Resampling.NEAREST if scale > 1 else Image.Resampling.LANCZOS
+    # resize() copies img.info, so the cutout metadata carries over
+    return img.resize(new_size, resample)
 
 
 def setup_filesystem(output_dir: str) -> AbstractFileSystem:
