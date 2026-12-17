@@ -22,6 +22,7 @@ class FilenameRequest(BaseModel):
     position: StringList | None = None
     survey: StringList | None = None
     filter: StringList | None = None
+    max: int | None = None
 
     model_config = ConfigDict(extra="allow")
 
