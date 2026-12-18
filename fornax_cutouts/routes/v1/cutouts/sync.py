@@ -91,7 +91,8 @@ async def _wait_for_result(async_result: AsyncResult, timeout: float = 15.0, pol
                 # Celery records an expired task as REVOKED with the reason "expired".
                 if exc.args == ("expired",):
                     logger.warning(
-                        f"Sync cutout task expired: task_id={async_result.id}",
+                        "Sync cutout task expired: task_id=%s",
+                        async_result.id,
                         extra={"event": "sync_cutout_expired", "task_id": async_result.id},
                     )
                     raise HTTPException(
@@ -99,14 +100,16 @@ async def _wait_for_result(async_result: AsyncResult, timeout: float = 15.0, pol
                     )
                 # Task revoked by celery for some other reason, log and raise a 500
                 logger.exception(
-                    f"Sync cutout task was revoked: task_id={async_result.id}",
+                    "Sync cutout task was revoked: task_id=%s",
+                    async_result.id,
                     extra={"event": "sync_cutout_revoked", "task_id": async_result.id},
                 )
                 raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Cutout task was revoked")
             except Exception:
                 # Any other exception, log and raise a 500
                 logger.exception(
-                    f"Sync cutout task failed: task_id={async_result.id}",
+                    "Sync cutout task failed: task_id=%s",
+                    async_result.id,
                     extra={"event": "sync_cutout_failed", "task_id": async_result.id},
                 )
                 raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Cutout task failed")
@@ -115,15 +118,18 @@ async def _wait_for_result(async_result: AsyncResult, timeout: float = 15.0, pol
         pass
 
     logger.error(
-        f"Sync cutout task timed out: task_id={async_result.id}",
+        "Sync cutout task timed out: task_id=%s",
+        async_result.id,
         extra={"event": "sync_cutout_timeout", "task_id": async_result.id, "timeout_s": timeout},
     )
     try:
         # Attempt to revoke the task
         await asyncio.wait_for(asyncio.to_thread(async_result.revoke, terminate=False), timeout=1.0)
     except Exception:
+        # revoke is best-effort. jobs in-flight are not cancelled (only when queued), just log and continue
         logger.info(
-            f"Could not revoke sync cutout task: task_id={async_result.id}",
+            "Could not revoke sync cutout task: task_id=%s",
+            async_result.id,
             extra={"event": "sync_cutout_revoke_failed", "task_id": async_result.id},
             exc_info=True,
         )
