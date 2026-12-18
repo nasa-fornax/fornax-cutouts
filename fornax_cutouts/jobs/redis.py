@@ -61,7 +61,7 @@ class RedisKeys:
 
     @property
     def uws(self):
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:uws"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:uws"
 
     @property
     def positions(self):
@@ -69,63 +69,63 @@ class RedisKeys:
 
     @property
     def cutout_limit_identity(self):
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:cutout_limit_identity"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:cutout_limit_identity"
 
     @property
     def cutout_limit_max(self):
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:cutout_limit_max"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:cutout_limit_max"
 
     @property
     def cutout_limit_window_seconds(self):
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:cutout_limit_window_seconds"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:cutout_limit_window_seconds"
 
     @property
     def pending_tasks(self):
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:pending_tasks"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:pending_tasks"
 
     @property
     def failed_tasks(self):
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:failed_tasks"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:failed_tasks"
 
     @property
     def current_batch_num(self):
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:current_batch_num"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:current_batch_num"
 
     @property
     def queued_task_count(self):
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:queued_task_count"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:queued_task_count"
 
     @property
     def executing_task_count(self):
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:executing_task_count"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:executing_task_count"
 
     @property
     def completed_task_count(self):
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:completed_task_count"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:completed_task_count"
 
     @property
     def skipped_task_count(self):
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:skipped_task_count"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:skipped_task_count"
 
     @property
     def total_task_count(self):
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:total_task_count"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:total_task_count"
 
     def batch_outstanding(self, batch_num: int) -> str:
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:batch:{batch_num}:outstanding"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:batch:{batch_num}:outstanding"
 
     def batch_descriptors(self, batch_num: int) -> str:
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:batch:{batch_num}:descriptors"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:batch:{batch_num}:descriptors"
 
     def batch_results(self, batch_num: int) -> str:
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:batch:{batch_num}:results"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:batch:{batch_num}:results"
 
     def batch_started(self, batch_num: int) -> str:
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:batch:{batch_num}:started"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:batch:{batch_num}:started"
 
     def batch_closed(self, batch_num: int) -> str:
         """Marker that freezes a batch. Deliberately absent from ``batch_keys`` so cleanup keeps it."""
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:batch:{batch_num}:closed"
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:batch:{batch_num}:closed"
 
     @property
     def job_keys(self) -> list[str]:
@@ -1058,7 +1058,7 @@ class SyncRedisCutoutJob:
         return {int(increment_id): json.loads(raw) for increment_id, raw in results.items()}
 
     # Task operations
-    def start_task(self, batch_num: int, increment_id: int) -> bool:
+    def start_task(self, batch_num: int, increment_id: int) -> int:
         """
         Mark a task as started and move it from queued to executing.
 
@@ -1070,19 +1070,20 @@ class SyncRedisCutoutJob:
             increment_id (int): Task index within the batch.
 
         Returns:
-            bool: True when this call recorded the start, False when it was already started
-            or the batch is closed.
+            int: ``1`` when this call recorded the start, ``0`` when the task was already
+            started, or ``-1`` when the batch is closed.
         """
-        inserted = self.__start_task_script(
-            keys=[
-                self.__keys.batch_closed(batch_num),
-                self.__keys.batch_started(batch_num),
-                self.__keys.queued_task_count,
-                self.__keys.executing_task_count,
-            ],
-            args=[str(increment_id), int(self.__get_destruction_ts())],
+        return int(
+            self.__start_task_script(
+                keys=[
+                    self.__keys.batch_closed(batch_num),
+                    self.__keys.batch_started(batch_num),
+                    self.__keys.queued_task_count,
+                    self.__keys.executing_task_count,
+                ],
+                args=[str(increment_id), int(self.__get_destruction_ts())],
+            )
         )
-        return int(inserted) == 1
 
     def __claim_and_finish(
         self,

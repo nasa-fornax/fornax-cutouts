@@ -49,7 +49,6 @@ Nested under `CUTOUTS__REDIS__`.
 | `CUTOUTS__REDIS__PORT`       | `int`    | `6379`      | Redis server port.                                                                                                                       |
 | `CUTOUTS__REDIS__IS_CLUSTER` | `bool`   | `false`     | Set to `true` to use the Redis Cluster client instead of the standard client.                                                            |
 | `CUTOUTS__REDIS__USE_SSL`    | `bool`   | `false`     | Enable TLS for the Redis connection.                                                                                                     |
-| `CUTOUTS__REDIS__TIMEOUT`    | `float`  | `15.0`      | Sync cutout result wait and queue expiration, in seconds.                                                                               |
 | `CUTOUTS__REDIS__SEARCH_EN`  | `bool`   | `false`     | Enable RediSearch index for fast filtered job listing by phase and creation time. Requires the RediSearch module on your Redis instance. |
 
 ---
@@ -64,8 +63,19 @@ Nested under `CUTOUTS__WORKER__`.
 | `CUTOUTS__WORKER__BATCH_SIZE_PER_WORKER`          | `int`    | `5`              | Number of cutout tasks dispatched per worker per batch. Tuning this affects memory usage and throughput.                  |
 | `CUTOUTS__WORKER__PREFETCH_MULTIPLIER`            | `int`    | `1`              | Celery prefetch multiplier. Keep at `1` for memory-intensive workloads.                                                   |
 | `CUTOUTS__WORKER__MAX_TASKS_PER_CHILD`            | `int`    | `0`              | Tasks a child process runs before Celery replaces it. `0` disables recycling, so the child runs until the worker stops.   |
-| `CUTOUTS__WORKER__BATCH_WATCHDOG_TIMEOUT_MINUTES` | `int`    | `45`             | Minutes after a batch is dispatched before the watchdog enqueues `write_results` for a batch that is still outstanding.    |
-| `CUTOUTS__WORKER__LARGE_CUTOUT_SIZE`              | `int`    | `2000`           | Longest cutout side, in pixels, at or above which `execute_cutout` is sent to the `high_mem` queue instead of `cutouts`.  |
+| `CUTOUTS__WORKER__BATCH_WATCHDOG_TIMEOUT_MINUTES` | `int`    | `45`             | Minutes after a batch is dispatched before the watchdog enqueues `write_results` for a batch that is still outstanding.   |
+
+---
+
+## Cutout Settings
+
+Nested under `CUTOUTS__CUTOUT__`.
+
+| Environment Variable                 | Type    | Default | Description                                                                                                                                                                                                                                                                               |
+| ------------------------------------ | ------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CUTOUTS__CUTOUT__SYNC_TIMEOUT`      | `float` | `15.0`  | Seconds the sync API waits for `execute_cutout` or `execute_color_preview` before returning `504`. This is independent of the worker time limit.                                                                                                                                          |
+| `CUTOUTS__CUTOUT__TIME_LIMIT`        | `int`   | `60`    | Hard Celery time limit in seconds for `execute_cutout` and `execute_color_preview`. The soft limit is 75% of this value. A stuck cutout cannot hold a worker process indefinitely.                                                                                                        |
+| `CUTOUTS__CUTOUT__LARGE_CUTOUT_SIZE` | `int`   | `2000`  | Longest cutout side, in pixels, at or above which `execute_cutout` is sent to the `high_mem` queue instead of `cutouts`. Angular sizes are converted with the mission plate scale. Angular-unit requests without a usable plate scale (sync or unknown missions) always go to `high_mem`. |
 
 ---
 

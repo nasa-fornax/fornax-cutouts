@@ -81,7 +81,7 @@ def cutout_queue_for_size(size: SizeSpec, mission: str | None) -> str:
         return HIGH_MEM_QUEUE
 
     size_px = size_spec_to_pixels(size, plate_scale_arcsec)
-    if max(size_px) >= CONFIG.worker.large_cutout_size:
+    if max(size_px) >= CONFIG.cutout.large_cutout_size:
         return HIGH_MEM_QUEUE
 
     return CUTOUTS_QUEUE
@@ -667,7 +667,7 @@ def write_results(self: Task, job_id: str, batch_num: int):
         for cr in cutout_results:
             cutouts_per_mission[cr.mission] += 1
 
-        failed_in_batch = sum(1 for x in results if x is None)
+        failed_in_batch = sum(1 for x in results.values() if x is None)
 
         log_message = f"Job {job_id} write results {batch_num}: {len(cutout_results)} cutout(s) succeeded, {failed_in_batch} missing/null."
         if job_complete:
@@ -1218,6 +1218,8 @@ def generate_color_preview(
     bind=True,
     pydantic=True,
     queue="cutouts",
+    soft_time_limit=max(1, int(CONFIG.cutout.time_limit * 0.75)),
+    time_limit=CONFIG.cutout.time_limit,
 )
 def execute_color_preview(
     self: Task,
@@ -1268,6 +1270,8 @@ def _enqueue_write_results(job_id: str, batch_num: int) -> None:
     bind=True,
     pydantic=True,
     queue="cutouts",
+    soft_time_limit=max(1, int(CONFIG.cutout.time_limit * 0.75)),
+    time_limit=CONFIG.cutout.time_limit,
 )
 def execute_cutout(
     self: Task,
@@ -1337,7 +1341,7 @@ def execute_cutout(
             if r.get_batch_outstanding(batch_num) <= 0:
                 _enqueue_write_results(job_id, batch_num)
             return None
-        if r.batch_is_closed(batch_num):
+        if r.start_task(batch_num, increment_id) == -1:
             logger.info(
                 f"Job {job_id} batch {batch_num} is closed, skipping cutout: increment={increment_id}",
                 extra={
@@ -1349,7 +1353,6 @@ def execute_cutout(
                 },
             )
             return None
-        r.start_task(batch_num, increment_id)
 
     cutout_kwargs = {
         "job_id": job_id,

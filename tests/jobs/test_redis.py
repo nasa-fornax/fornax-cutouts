@@ -221,8 +221,8 @@ class TestSyncRedisCutoutJobTaskOperations:
         job = _prepare_batch(sync_redis, job_id, 1)
         keys = RedisKeys(job_id)
 
-        assert job.start_task(1, 0) is True
-        assert job.start_task(1, 0) is False
+        assert job.start_task(1, 0) == 1
+        assert job.start_task(1, 0) == 0
 
         assert int(sync_redis.get(keys.queued_task_count)) == 0
         assert int(sync_redis.get(keys.executing_task_count)) == 1
@@ -300,9 +300,20 @@ class TestClosedBatch:
 
         job.close_batch(1)
 
-        assert job.start_task(1, 0) is False
+        assert job.start_task(1, 0) == -1
         assert int(sync_redis.get(keys.queued_task_count)) == 1
         assert int(sync_redis.get(keys.executing_task_count)) == 0
+
+    def test_start_of_already_started_task_after_close_returns_closed(self, sync_redis, job_id):
+        job = _prepare_batch(sync_redis, job_id, 1)
+        keys = RedisKeys(job_id)
+
+        assert job.start_task(1, 0) == 1
+        job.close_batch(1)
+
+        assert job.start_task(1, 0) == -1
+        assert int(sync_redis.get(keys.queued_task_count)) == 0
+        assert int(sync_redis.get(keys.executing_task_count)) == 1
 
     def test_close_marker_survives_batch_cleanup(self, sync_redis, job_id):
         job = _prepare_batch(sync_redis, job_id, 1)
@@ -344,8 +355,8 @@ class TestTaskCounterAtomicity:
         keys = RedisKeys(job_id)
 
         with _OmitFollowUpPipelines(sync_redis) as guard:
-            assert job.start_task(1, 0) is True
-            assert job.start_task(1, 0) is False
+            assert job.start_task(1, 0) == 1
+            assert job.start_task(1, 0) == 0
 
         assert guard.calls <= 1
         assert int(sync_redis.get(keys.queued_task_count)) == 0

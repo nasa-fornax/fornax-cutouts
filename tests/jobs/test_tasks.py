@@ -11,6 +11,7 @@ from celery import Celery
 from celery.backends.base import Backend
 from vo_models.uws.types import ErrorType, ExecutionPhase
 
+from fornax_cutouts.config import CONFIG
 from fornax_cutouts.jobs.redis import TOTAL_PENDING_TASKS_KEY, AsyncRedisCutoutJob, RedisKeys, SyncRedisCutoutJob
 from fornax_cutouts.jobs.tasks import (
     HIGH_MEM_QUEUE,
@@ -187,7 +188,7 @@ class TestExecuteCutoutErrorHandling:
     def test_async_invalid_query_skips_and_returns_none(self, mock_job_cls, _mock_redis, mock_generate):
         mock_job = MagicMock()
         mock_job.batch_result_hexists.return_value = False
-        mock_job.batch_is_closed.return_value = False
+        mock_job.start_task.return_value = 1
         mock_job.skip_task.return_value = 1
         mock_job_cls.return_value = mock_job
         mock_generate.side_effect = astrocut.exceptions.InvalidQueryError("Cutout contains no data")
@@ -202,7 +203,7 @@ class TestExecuteCutoutErrorHandling:
     def test_async_source_resolution_error_fails_and_returns_none(self, mock_job_cls, _mock_redis, mock_generate):
         mock_job = MagicMock()
         mock_job.batch_result_hexists.return_value = False
-        mock_job.batch_is_closed.return_value = False
+        mock_job.start_task.return_value = 1
         mock_job.fail_task.return_value = 1
         mock_job_cls.return_value = mock_job
         mock_generate.side_effect = SourceFileResolutionException("s3://bucket/image.asdf")
@@ -217,7 +218,7 @@ class TestExecuteCutoutErrorHandling:
     def test_async_unexpected_error_fails_and_returns_none(self, mock_job_cls, _mock_redis, mock_generate):
         mock_job = MagicMock()
         mock_job.batch_result_hexists.return_value = False
-        mock_job.batch_is_closed.return_value = False
+        mock_job.start_task.return_value = 1
         mock_job.fail_task.return_value = 1
         mock_job_cls.return_value = mock_job
         mock_generate.side_effect = RuntimeError("boom")
@@ -650,3 +651,65 @@ class TestExecuteCutoutRedelivery:
         )
         assert int(sync_redis.get(keys.queued_task_count)) == 1
         assert sync_redis.hexists(keys.batch_started(1), "0") == 0
+
+    def test_skips_when_batch_closes_before_start(
+        self, mock_redis_factory, mock_revoke, mock_write_results, mock_generate, sync_redis, job_id
+    ):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
+        sync_redis.set(keys.queued_task_count, 1)
+        sync_redis.set(keys.batch_outstanding(1), 1)
+        job.close_batch(1)
+
+        assert _run_redelivered_cutout(job_id) is None
+
+        mock_generate.assert_not_called()
+        mock_write_results.assert_not_called()
+        assert int(sync_redis.get(keys.queued_task_count)) == 1
+        assert sync_redis.hexists(keys.batch_started(1), "0") == 0
+
+    def test_skips_when_start_task_reports_closed_batch(
+        self, mock_redis_factory, mock_revoke, mock_write_results, mock_generate, sync_redis, job_id
+    ):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        sync_redis.set(keys.queued_task_count, 1)
+        sync_redis.set(keys.batch_outstanding(1), 1)
+        original_start = SyncRedisCutoutJob.start_task
+
+        def close_then_start(self, batch_num, increment_id):
+            self.close_batch(batch_num)
+            return original_start(self, batch_num, increment_id)
+
+        with patch.object(SyncRedisCutoutJob, "start_task", close_then_start):
+            assert _run_redelivered_cutout(job_id) is None
+
+        mock_generate.assert_not_called()
+        mock_write_results.assert_not_called()
+        assert int(sync_redis.get(keys.queued_task_count)) == 1
+        assert sync_redis.hexists(keys.batch_started(1), "0") == 0
+
+    def test_redelivery_of_started_cutout_still_generates(
+        self, mock_redis_factory, mock_revoke, mock_write_results, mock_generate, sync_redis, job_id
+    ):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
+        sync_redis.set(keys.queued_task_count, 1)
+        sync_redis.set(keys.batch_outstanding(1), 1)
+        job.start_task(1, 0)
+        mock_generate.return_value = CutoutResponse(mission="ps1", position=(10.0, 20.0), size_px=(256, 256))
+
+        result = _run_redelivered_cutout(job_id)
+
+        mock_generate.assert_called_once()
+        assert result is not None
+        assert sync_redis.hexists(keys.batch_results(1), "0") == 1
+
+
+def test_cutout_tasks_use_configured_time_limit():
+    assert execute_cutout.time_limit == CONFIG.cutout.time_limit
+    assert execute_color_preview.time_limit == CONFIG.cutout.time_limit
+    assert execute_cutout.soft_time_limit == max(1, int(CONFIG.cutout.time_limit * 0.75))
+    assert execute_color_preview.soft_time_limit == max(1, int(CONFIG.cutout.time_limit * 0.75))

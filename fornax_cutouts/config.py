@@ -22,7 +22,6 @@ class RedisConfig(BaseModel):
     port: int = 6379
     is_cluster: bool = False
     use_ssl: bool = False
-    timeout: float = 15.0
     search_en: bool = False
 
     @property
@@ -44,7 +43,24 @@ class WorkerConfig(BaseModel):
     prefetch_multiplier: int = 1
     max_tasks_per_child: int = Field(default=0, ge=0)
     batch_watchdog_timeout_minutes: int = 45
-    large_cutout_size: int = Field(default=2000, ge=1)
+
+
+class CutoutConfig(BaseModel):
+    sync_timeout: float = Field(
+        default=15.0,
+        gt=0,
+        description="Seconds the sync API waits for a cutout task before returning 504.",
+    )
+    time_limit: int = Field(
+        default=60,
+        ge=1,
+        description="Hard Celery time limit in seconds for execute_cutout and execute_color_preview.",
+    )
+    large_cutout_size: int = Field(
+        default=2000,
+        ge=1,
+        description="Longest cutout side in pixels at or above which execute_cutout is routed to high_mem.",
+    )
 
 
 class StorageConfig(BaseModel):
@@ -83,6 +99,7 @@ class FornaxCutoutsConfig(BaseSettings):
 
     redis: RedisConfig = Field(default_factory=RedisConfig)
     worker: WorkerConfig = Field(default_factory=WorkerConfig)
+    cutout: CutoutConfig = Field(default_factory=CutoutConfig)
     log: LoggingConfig = Field(default_factory=LoggingConfig)
     cutout_limit: CutoutLimitConfig = Field(default_factory=CutoutLimitConfig)
 

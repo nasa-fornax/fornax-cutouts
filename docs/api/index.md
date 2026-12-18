@@ -81,7 +81,7 @@ If a mission can be inferred from a source file (see `source_file_patterns`), th
 
 Both endpoints return `204 No Content` if the requested region contains no data. `/sync/single` returns `404` if the mission source resolver cannot resolve the file.
 
-Both endpoints return `504` if the result wait exceeds `CUTOUTS__REDIS__TIMEOUT`. A task failure or explicit revocation returns `500`.
+Both endpoints return `504` if the result wait exceeds `CUTOUTS__CUTOUT__SYNC_TIMEOUT`. A task failure or explicit revocation returns `500`.
 
 For S3 storage backends, sync results are returned as presigned HTTPS URLs. The API signs any `s3://` paths returned by the worker. Expiration is `CUTOUTS__SYNC_TTL` seconds (default: 1 hour). When `CUTOUTS__STORAGE__RETURN_SIGNED_URLS` is `true`, workers may already return presigned URLs (see [Configuration](../configuration.md#storage-settings)).
 

@@ -221,7 +221,7 @@ class CutoutsSyncHandler:
             priority=celery_priority,
             queue=celery_queue,
         )
-        ret = await _wait_for_result(async_result, timeout=CONFIG.redis.timeout)
+        ret = await _wait_for_result(async_result, timeout=CONFIG.cutout.sync_timeout)
         if ret is None:
             return Response(status_code=status.HTTP_204_NO_CONTENT)
         ret = CutoutResponse.model_validate(ret)
@@ -284,7 +284,7 @@ class CutoutsSyncHandler:
             priority=0,
             expires=CONFIG.redis.timeout,
         )
-        ret = await _wait_for_result(async_result, timeout=CONFIG.redis.timeout)
+        ret = await _wait_for_result(async_result, timeout=CONFIG.cutout.sync_timeout)
         if ret is None:
             return Response(status_code=status.HTTP_204_NO_CONTENT)
         ret = CutoutResponse.model_validate(ret)

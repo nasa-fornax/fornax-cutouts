@@ -84,16 +84,18 @@ The worker connects to Redis (configured via `CUTOUTS__REDIS__*`) and begins con
 
 The service uses two queues by default:
 
-| Queue      | Purpose                                                                                                                                                                        |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `cutouts`  | Individual cutout execution tasks (`execute_cutout`).                                                                                                                          |
-| `high_mem` | Job orchestration (`schedule_job`, `batch_cutouts`, `write_results`, `batch_watchdog`) and cutouts whose longest side is at least `CUTOUTS__WORKER__LARGE_CUTOUT_SIZE` pixels. |
+| Queue      | Purpose                                                                                                                                                                                                                                                        |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cutouts`  | Individual cutout execution tasks (`execute_cutout`).                                                                                                                                                                                                          |
+| `high_mem` | Job orchestration (`schedule_job`, `batch_cutouts`, `write_results`, `batch_watchdog`), cutouts whose longest side is at least `CUTOUTS__CUTOUT__LARGE_CUTOUT_SIZE` pixels, and angular-unit requests without a usable plate scale (sync or unknown missions). |
+
+Large cutouts share `high_mem` with orchestration. Celery priority only orders queued tasks; it cannot preempt a cutout that is already running. A `high_mem` worker therefore needs concurrency greater than 1 so `batch_watchdog` and the other orchestration tasks can still run while a large cutout is in progress. `execute_cutout` is also bounded by `CUTOUTS__CUTOUT__TIME_LIMIT`.
 
 You can run separate worker pools for each queue to control resource allocation:
 
 ```bash
-# High-memory orchestration worker (1 process)
-fornax-cutouts worker -Q high_mem -c 1 -n orchestrator@%h
+# High-memory worker: keep concurrency above 1 so large cutouts cannot block orchestration
+fornax-cutouts worker -Q high_mem -c 2 -n orchestrator@%h
 
 # Cutout execution workers (scaled to CPU count)
 fornax-cutouts worker -Q cutouts -c 8 -n executor@%h

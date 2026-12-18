@@ -356,7 +356,7 @@ class TestSync:
         assert call.kwargs["task_id"].startswith("sync-color-")
 
     def test_single_cutout_timeout(self, api, monkeypatch):
-        monkeypatch.setattr(CONFIG.redis, "timeout", 0)
+        monkeypatch.setattr(CONFIG.cutout, "sync_timeout", 0)
         result = MagicMock()
         result.ready.return_value = False
         api.execute_cutout.apply_async.return_value = result

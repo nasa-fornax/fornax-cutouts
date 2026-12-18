@@ -34,11 +34,10 @@ and REST API exposure automatically.
 
 Configure the broker/backend with the following `CUTOUTS__REDIS__*` settings for local development:
 
-| Variable                  | Default     | Purpose                      |
-| ------------------------- | ----------- | ---------------------------- |
-| `CUTOUTS__REDIS__HOST`    | `localhost` | Redis hostname               |
-| `CUTOUTS__REDIS__PORT`    | `6379`      | Redis port                   |
-| `CUTOUTS__REDIS__TIMEOUT` | `15.0`      | Sync result wait and queue expiration (seconds) |
+| Variable               | Default     | Purpose        |
+| ---------------------- | ----------- | -------------- |
+| `CUTOUTS__REDIS__HOST` | `localhost` | Redis hostname |
+| `CUTOUTS__REDIS__PORT` | `6379`      | Redis port     |
 
 The API and workers must use the same Redis instance (and compatible TLS/cluster settings).
 See the [configuration reference](https://nasa-fornax.github.io/fornax-cutouts/configuration)
