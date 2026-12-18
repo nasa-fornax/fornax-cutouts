@@ -499,6 +499,37 @@ class TestWriteResultsCompletion:
         assert int(sync_redis.get(keys.executing_task_count)) == 0
         mock_batch.assert_called_once()
 
+    @patch("fornax_cutouts.jobs.tasks.celery_app.control.revoke")
+    def test_redelivery_after_requeue_does_not_duplicate_pending(
+        self, mock_revoke, mock_redis_factory, mock_batch, sync_redis, job_id
+    ):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        descriptors = [descriptor(job_id, "a.fits"), descriptor(job_id, "b.fits")]
+        _store_batch_descriptors(sync_redis, job_id, 1, descriptors)
+        sync_redis.set(keys.total_task_count, 2)
+        sync_redis.set(keys.completed_task_count, 1)
+        sync_redis.set(keys.executing_task_count, 1)
+        sync_redis.set(keys.current_batch_num, 1)
+        sync_redis.hset(keys.batch_results(1), "0", "null")
+        sync_redis.hset(keys.batch_started(1), "1", "1")
+
+        job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
+        job.close_batch(1)
+        job.requeue_missing_batch_tasks(1, [(1, descriptors[1])])
+        job.increment_total_pending_tasks(1)
+
+        write_results.run(job_id=job_id, batch_num=1)
+
+        pending = [json.loads(raw) for raw in sync_redis.lrange(keys.pending_tasks, 0, -1)]
+        assert pending == [descriptors[1]]
+        assert int(sync_redis.get(keys.executing_task_count)) == 0
+        assert int(sync_redis.get(TOTAL_PENDING_TASKS_KEY)) == 1
+        mock_batch.assert_called_once_with(
+            kwargs={"job_id": job_id, "batch_num": 2},
+            task_id=f"batch_cutouts-{job_id}-2",
+        )
+
     def test_completes_job_when_counts_match(self, mock_redis_factory, mock_batch, sync_redis, job_id):
         mock_redis_factory.return_value = sync_redis
         keys = RedisKeys(job_id)

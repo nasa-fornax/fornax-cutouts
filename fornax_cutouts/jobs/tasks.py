@@ -491,15 +491,13 @@ def _requeue_batch_tasks_missing_results(
 
     The batch must already be closed, so ``arrived_increment_ids`` (read after the close)
     is final: a late finish is dropped by ``claim_finish.lua`` and cannot be counted a
-    second time once its descriptor is requeued. The queued or executing counter is
-    decremented for each requeued cutout, guarded against going negative.
+    second time once its descriptor is requeued. Pending-list writes, queued/executing
+    decrements, and the requeue marker happen in one Redis script, so a retry cannot
+    enqueue the same descriptors again.
     """
-    job_status = r.get_job_result_status()
-    executing_tasks = job_status["executing_jobs"]
-    queued_tasks = job_status["queued_jobs"]
     descriptors = r.get_batch_descriptors(batch_num)
 
-    stranded: list[dict] = []
+    missing: list[tuple[int, dict]] = []
     for increment_id, descriptor in enumerate(descriptors):
         if increment_id in arrived_increment_ids:
             continue
@@ -511,18 +509,13 @@ def _requeue_batch_tasks_missing_results(
             ),
             terminate=True,
         )
-        if r.batch_task_was_started(batch_num, increment_id):
-            if executing_tasks > 0:
-                executing_tasks = r.decrement_executing_task_count()
-        elif queued_tasks > 0:
-            queued_tasks = r.decrement_queued_task_count()
-        stranded.append(descriptor)
+        missing.append((increment_id, descriptor))
 
-    if stranded:
-        r.push_pending_tasks(stranded)
-        r.increment_total_pending_tasks(len(stranded))
+    requeued = r.requeue_missing_batch_tasks(batch_num, missing)
+    if requeued:
+        r.increment_total_pending_tasks(requeued)
 
-    return len(stranded)
+    return requeued
 
 
 @celery_app.task(

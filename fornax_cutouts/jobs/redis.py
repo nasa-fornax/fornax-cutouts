@@ -53,6 +53,7 @@ TERMINAL_PHASES = [
 _JOB_LUA = files("fornax_cutouts.jobs") / "lua"
 _START_TASK_SCRIPT = (_JOB_LUA / "start_task.lua").read_text(encoding="utf-8")
 _CLAIM_FINISH_SCRIPT = (_JOB_LUA / "claim_finish.lua").read_text(encoding="utf-8")
+_REQUEUE_MISSING_SCRIPT = (_JOB_LUA / "requeue_missing.lua").read_text(encoding="utf-8")
 
 
 @dataclass
@@ -126,6 +127,10 @@ class RedisKeys:
     def batch_closed(self, batch_num: int) -> str:
         """Marker that freezes a batch. Deliberately absent from ``batch_keys`` so cleanup keeps it."""
         return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:batch:{batch_num}:closed"
+
+    def batch_requeued(self, batch_num: int) -> str:
+        """Marker that missing descriptors were returned to pending. Kept after batch cleanup."""
+        return f"{CUTOUT_JOB_PREFIX}:{{{self.job_id}}}:batch:{batch_num}:requeued"
 
     @property
     def job_keys(self) -> list[str]:
@@ -649,6 +654,7 @@ class SyncRedisCutoutJob:
         self.__destruction_ts: float | None = None
         self.__start_task_script: Callable = redis_client.register_script(_START_TASK_SCRIPT)
         self.__claim_finish_script: Callable = redis_client.register_script(_CLAIM_FINISH_SCRIPT)
+        self.__requeue_missing_script: Callable = redis_client.register_script(_REQUEUE_MISSING_SCRIPT)
 
     def __get_destruction_ts(self) -> float:
         """
@@ -1017,6 +1023,39 @@ class SyncRedisCutoutJob:
             bool: True if the batch is closed.
         """
         return bool(self.__redis_client.exists(self.__keys.batch_closed(batch_num)))
+
+    def requeue_missing_batch_tasks(self, batch_num: int, missing: list[tuple[int, dict]]) -> int:
+        """
+        Push missing batch descriptors back to pending and adjust queued/executing counts.
+
+        The pending-list writes, counter decrements, and requeue marker happen in one
+        Redis script, so a retry cannot enqueue the same descriptors again.
+
+        Args:
+            batch_num (int): Batch identifier within this job.
+            missing (list[tuple[int, dict]]): ``(increment_id, descriptor)`` pairs that
+                had no result in this write.
+
+        Returns:
+            int: Number of descriptors pushed on this call. ``0`` when this batch was
+            already requeued, including a first call with nothing missing.
+        """
+        args: list[str | int] = [int(self.__get_destruction_ts()), len(missing)]
+        for increment_id, descriptor in missing:
+            args.extend([str(increment_id), json_dumps_with_encoders(descriptor)])
+
+        return int(
+            self.__requeue_missing_script(
+                keys=[
+                    self.__keys.batch_requeued(batch_num),
+                    self.__keys.pending_tasks,
+                    self.__keys.queued_task_count,
+                    self.__keys.executing_task_count,
+                    self.__keys.batch_started(batch_num),
+                ],
+                args=args,
+            )
+        )
 
     def batch_result_hexists(self, batch_num: int, increment_id: int) -> bool:
         """

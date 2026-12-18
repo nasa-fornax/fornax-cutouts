@@ -324,6 +324,23 @@ class TestClosedBatch:
         assert job.batch_is_closed(1) is True
         assert 0 < sync_redis.ttl(RedisKeys(job_id).batch_closed(1)) <= CONFIG.async_ttl
 
+    def test_requeue_missing_is_idempotent(self, sync_redis, job_id):
+        job = _prepare_batch(sync_redis, job_id, 2)
+        keys = RedisKeys(job_id)
+        job.start_task(1, 1)
+        missing = [(1, descriptor(job_id, "b.fits"))]
+
+        assert job.requeue_missing_batch_tasks(1, missing) == 1
+        assert job.requeue_missing_batch_tasks(1, missing) == 0
+
+        pending = [json.loads(raw) for raw in sync_redis.lrange(keys.pending_tasks, 0, -1)]
+        assert pending == [descriptor(job_id, "b.fits")]
+        assert int(sync_redis.get(keys.executing_task_count)) == 0
+
+        job.delete_batch_keys(1)
+        assert sync_redis.exists(keys.batch_requeued(1))
+        assert 0 < sync_redis.ttl(keys.batch_requeued(1)) <= CONFIG.async_ttl
+
 
 class _OmitFollowUpPipelines:
     """Run the first pipeline and drop every later one, as if the worker died between them."""
