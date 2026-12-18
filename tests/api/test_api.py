@@ -326,7 +326,7 @@ class TestSync:
         assert kwargs["mission"] == "sync"
         assert kwargs["output_dir"].endswith(f"cutouts/sync/{kwargs['job_id']}")
         assert call.kwargs["priority"] == 0
-        assert call.kwargs["expires"] == CONFIG.redis.timeout
+        assert call.kwargs["expires"] == CONFIG.cutout.sync_timeout
         assert call.kwargs["task_id"].startswith(f"sync-single-{kwargs['job_id']}-")
 
     def test_color_preview(self, api):
@@ -352,7 +352,7 @@ class TestSync:
         assert kwargs["target"] == TargetPosition(_SYNC_RA, _SYNC_DEC)
         assert kwargs["size"] == {"x": _SYNC_SIZE, "y": _SYNC_SIZE, "units": "px"}
         assert call.kwargs["priority"] == 0
-        assert call.kwargs["expires"] == CONFIG.redis.timeout
+        assert call.kwargs["expires"] == CONFIG.cutout.sync_timeout
         assert call.kwargs["task_id"].startswith("sync-color-")
 
     def test_single_cutout_timeout(self, api, monkeypatch):
@@ -369,7 +369,7 @@ class TestSync:
         result.revoke.assert_called_once_with(terminate=False)
 
     def test_single_cutout_timeout_when_revoke_fails(self, api, monkeypatch, caplog):
-        monkeypatch.setattr(CONFIG.redis, "timeout", 0)
+        monkeypatch.setattr(CONFIG.cutout, "sync_timeout", 0)
         result = MagicMock(id="sync-task")
         result.ready.return_value = False
         result.revoke.side_effect = OperationalError("broker unavailable")
@@ -391,7 +391,7 @@ class TestSync:
         )
 
     def test_color_preview_timeout(self, api, monkeypatch):
-        monkeypatch.setattr(CONFIG.redis, "timeout", 0)
+        monkeypatch.setattr(CONFIG.cutout, "sync_timeout", 0)
         result = MagicMock()
         result.ready.return_value = False
         api.execute_color_preview.apply_async.return_value = result
@@ -423,7 +423,7 @@ class TestSync:
         assert response.json()["detail"] == f"Source file {_SYNC_FILENAME} could not be resolved"
 
     def test_single_cutout_result_arriving_after_timeout_returns_504(self, api, monkeypatch):
-        monkeypatch.setattr(CONFIG.redis, "timeout", 0.01)
+        monkeypatch.setattr(CONFIG.cutout, "sync_timeout", 0.01)
         result = _celery_result(_SINGLE_CUTOUT_RESULT)
 
         def late_result():

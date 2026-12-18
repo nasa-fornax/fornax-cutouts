@@ -217,7 +217,7 @@ class CutoutsSyncHandler:
                 "mission": "sync",
             },
             task_id=f"sync-single-{job_id}-{task_uid}",
-            expires=CONFIG.redis.timeout,
+            expires=CONFIG.cutout.sync_timeout,
             priority=celery_priority,
             queue=celery_queue,
         )
@@ -282,7 +282,7 @@ class CutoutsSyncHandler:
             },
             task_id=f"sync-color-{job_id}-{task_uid}",
             priority=0,
-            expires=CONFIG.redis.timeout,
+            expires=CONFIG.cutout.sync_timeout,
         )
         ret = await _wait_for_result(async_result, timeout=CONFIG.cutout.sync_timeout)
         if ret is None:
