@@ -47,6 +47,7 @@ dependencies = [
     "duckdb>=1.4.1",
     "pyarrow>=20.0.0",
     "pandas>=2.3.3",
+    "pillow"
 ]
 
 [project.urls]
