@@ -1,9 +1,10 @@
 import asyncio
-import time
 import uuid
 from typing import Annotated
 from urllib.parse import urlencode
 
+from celery.exceptions import TaskRevokedError
+from celery.result import AsyncResult
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 from fastapi_utils.cbv import cbv
@@ -14,10 +15,13 @@ from fornax_cutouts.jobs.tasks import enqueue_task, execute_color_preview, execu
 from fornax_cutouts.models.base import TargetPosition
 from fornax_cutouts.models.cutouts import CutoutResponse
 from fornax_cutouts.sources import cutout_registry
+from fornax_cutouts.utils.exceptions import SourceFileResolutionException
+from fornax_cutouts.utils.logging import get_logger
 from fornax_cutouts.utils.units import SizeSpec, SizeUnit
 
 sync_router = APIRouter(prefix="/cutouts", tags=["Sync Cutouts"])
 _s3_fs: AbstractFileSystem | None = None
+logger = get_logger()
 
 
 def _get_s3_fs() -> AbstractFileSystem:
@@ -67,7 +71,7 @@ def _check_max_cutout_size(source_files: list[str], size: SizeSpec) -> None:
             )
 
 
-async def _wait_for_result(async_result, timeout: float = 15.0, poll_interval: float = 0.2):
+async def _wait_for_result(async_result: AsyncResult, timeout: float = 15.0, poll_interval: float = 0.2):
     """
     Poll for a Celery task result by repeatedly calling ready() instead of using the
     pubsub-based AsyncResult.get(). The pubsub get() holds a single socket open and is
@@ -75,12 +79,64 @@ async def _wait_for_result(async_result, timeout: float = 15.0, poll_interval: f
     same pubsub connection and interleave RESP2 reads, producing InvalidResponse errors.
     ready() uses the normal connection pool (one pooled GET per call) and is safe.
     """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if await asyncio.to_thread(async_result.ready):
-            return await asyncio.to_thread(async_result.get, propagate=True)
-        await asyncio.sleep(poll_interval)
-    raise TimeoutError(f"Sync cutout task did not complete within {timeout}s")
+    try:
+        async with asyncio.timeout(timeout):
+            try:
+                while not await asyncio.to_thread(async_result.ready):
+                    await asyncio.sleep(poll_interval)
+                return await asyncio.to_thread(async_result.get, propagate=True)
+            except SourceFileResolutionException:
+                raise
+            except TaskRevokedError as exc:
+                # Celery records an expired task as REVOKED with the reason "expired".
+                if exc.args == ("expired",):
+                    logger.warning(
+                        "Sync cutout task expired: task_id=%s",
+                        async_result.id,
+                        extra={"event": "sync_cutout_expired", "task_id": async_result.id},
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail="Cutout task expired before starting"
+                    )
+                # Task revoked by celery for some other reason, log and raise a 500
+                logger.exception(
+                    "Sync cutout task was revoked: task_id=%s",
+                    async_result.id,
+                    extra={"event": "sync_cutout_revoked", "task_id": async_result.id},
+                )
+                raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Cutout task was revoked")
+            except Exception:
+                # Any other exception, log and raise a 500
+                logger.exception(
+                    "Sync cutout task failed: task_id=%s",
+                    async_result.id,
+                    extra={"event": "sync_cutout_failed", "task_id": async_result.id},
+                )
+                raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Cutout task failed")
+    except TimeoutError:
+        # handle the timeout error below
+        pass
+
+    logger.error(
+        "Sync cutout task timed out: task_id=%s",
+        async_result.id,
+        extra={"event": "sync_cutout_timeout", "task_id": async_result.id, "timeout_s": timeout},
+    )
+    try:
+        # Attempt to revoke the task
+        await asyncio.wait_for(asyncio.to_thread(async_result.revoke, terminate=False), timeout=1.0)
+    except Exception:
+        # revoke is best-effort. jobs in-flight are not cancelled (only when queued), just log and continue
+        logger.info(
+            "Could not revoke sync cutout task: task_id=%s",
+            async_result.id,
+            extra={"event": "sync_cutout_revoke_failed", "task_id": async_result.id},
+            exc_info=True,
+        )
+    raise HTTPException(
+        status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+        detail=f"Sync cutout task did not complete within {timeout}s",
+    )
 
 
 @cbv(sync_router)
@@ -110,6 +166,7 @@ class CutoutsSyncHandler:
         responses={
             status.HTTP_204_NO_CONTENT: {"description": "Cutout contains no data"},
             status.HTTP_404_NOT_FOUND: {"description": "Source file could not be resolved"},
+            status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Cutout task failed or was revoked"},
             status.HTTP_504_GATEWAY_TIMEOUT: {"description": "Sync cutout task timed out"},
         },
     )
@@ -153,6 +210,7 @@ class CutoutsSyncHandler:
             },
             task_id=f"sync-single-{job_id}-{task_uid}",
             priority=0,
+            expires=CONFIG.redis.timeout,
         )
         ret = await _wait_for_result(async_result, timeout=CONFIG.redis.timeout)
         if ret is None:
@@ -173,6 +231,7 @@ class CutoutsSyncHandler:
         responses={
             status.HTTP_204_NO_CONTENT: {"description": "Cutout contains no data"},
             status.HTTP_404_NOT_FOUND: {"description": "Source file could not be resolved"},
+            status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Cutout task failed or was revoked"},
             status.HTTP_504_GATEWAY_TIMEOUT: {"description": "Sync cutout task timed out"},
         },
     )
@@ -214,6 +273,7 @@ class CutoutsSyncHandler:
             },
             task_id=f"sync-color-{job_id}-{task_uid}",
             priority=0,
+            expires=CONFIG.redis.timeout,
         )
         ret = await _wait_for_result(async_result, timeout=CONFIG.redis.timeout)
         if ret is None:

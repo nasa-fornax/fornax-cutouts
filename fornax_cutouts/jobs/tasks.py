@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 import astrocut
 from astropy.coordinates import SkyCoord
 from celery import Task
+from celery.result import AsyncResult
 from fsspec import AbstractFileSystem, filesystem
 from vo_models.uws.types import ErrorType
 from vo_models.voresource.types import UTCTimestamp
@@ -51,7 +52,7 @@ SYNC_MISSIONS = ("sync", "sync_cutout")
 _PLACEHOLDER_MISSIONS = frozenset(("", *SYNC_MISSIONS))
 
 
-async def enqueue_task(task: Task | Callable[..., Any], **options: Any) -> Any:
+async def enqueue_task(task: Task | Callable[..., Any], **options: Any) -> AsyncResult:
     """Enqueue a Celery task asynchronously in a thread.
 
     apply_async() is a Redis call so we run it in a thread to avoid blocking the event loop
