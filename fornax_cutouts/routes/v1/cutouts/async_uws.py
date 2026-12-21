@@ -21,6 +21,7 @@ from fornax_cutouts.jobs.redis import AsyncRedisCutoutJob, async_get_uws_jobs, a
 from fornax_cutouts.jobs.results import render_cutout_results
 from fornax_cutouts.jobs.tasks import enqueue_task, schedule_job
 from fornax_cutouts.models.metadata import MultiMissionCutoutRequest
+from fornax_cutouts.sources import cutout_registry
 from fornax_cutouts.utils.form_data import _filename_params, form_parser
 from fornax_cutouts.utils.html_link import html_link
 from fornax_cutouts.utils.logging import get_logger
@@ -141,6 +142,13 @@ class CutoutsUWSHandler:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="At least one mission must be specified",
+            )
+        validation_results = cutout_registry.validate_mission_params(mission_params=mission_params, size=size_spec)
+        invalid_missions = [mission for mission, is_valid in validation_results.items() if not is_valid]
+        if invalid_missions:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid parameters for mission(s): {', '.join(repr(m) for m in invalid_missions)}",
             )
         request_params = {
             "position": position,

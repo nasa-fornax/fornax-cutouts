@@ -143,20 +143,6 @@ def schedule_job(
 
     redis_update_time = time.perf_counter()
 
-    validated_params = cutout_registry.validate_mission_params(mission_params=mission_params, size=size)
-
-    # Filter out invalid mission parameters.
-    valid_mission_params: dict[str, dict] = {}
-    for mission, is_valid in validated_params.items():
-        if not is_valid:
-            logger.warning(
-                f"Mission {mission!r} params are not valid",
-                extra={"event": "mission_params_invalid", "job_id": job_id, "mission": mission},
-            )
-        else:
-            valid_mission_params[mission] = mission_params[mission]
-    validate_mission_params_time = time.perf_counter()
-
     total_jobs = 0
     mission_cutout_counts: defaultdict[str, int] = defaultdict(int)
 
@@ -166,7 +152,7 @@ def schedule_job(
 
         target_fnames = cutout_registry.get_target_filenames(
             position=resolved_positions,
-            mission_params=valid_mission_params,
+            mission_params=mission_params,
         )
 
         descriptors = []
@@ -211,7 +197,7 @@ def schedule_job(
                 "event": "job_no_cutouts",
                 "job_id": job_id,
                 "owner_id": owner_id,
-                "missions": list(valid_mission_params.keys()),
+                "missions": list(mission_params.keys()),
             },
         )
         return
@@ -275,8 +261,7 @@ def schedule_job(
             "owner_id": owner_id,
             "timings_s": {
                 "redis_update": round(redis_update_time - start_time, 4),
-                "validate_mission_params": round(validate_mission_params_time - redis_update_time, 4),
-                "push_pending_tasks": round(push_pending_tasks_time - validate_mission_params_time, 4),
+                "push_pending_tasks": round(push_pending_tasks_time - redis_update_time, 4),
                 "metadata_update": round(metadata_update_time - push_pending_tasks_time, 4),
                 "dispatch_batch": round(batch_cutouts_task_time - metadata_update_time, 4),
                 "total": round(batch_cutouts_task_time - start_time, 4),
