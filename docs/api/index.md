@@ -74,8 +74,9 @@ Sync endpoints execute cutouts inline and return results immediately. Suitable f
 | `size_y`          | `float`  | No       | Cutout height in `units`. Defaults to `size` (square). |
 | `units`           | `string` | No       | Units for `size` and `size_y`: `px` (default), `s` (arcsec), `m` (arcmin), `d` (deg). |
 | `include_preview` | `bool`   | No       | Also generate a JPEG preview alongside the FITS cutout. |
+| `preview_size_px` | `int`    | No       | Size of the JPEG preview in pixels along its longest side. |
 
-`/sync/color` accepts the same `size`, `size_y`, and `units` parameters.
+`/sync/color` accepts the same `size`, `size_y`, `units`, `include_preview`, and `preview_size_px` parameters.
 
 If a mission can be inferred from a source file (see `source_file_patterns`), the requested size is converted to pixels using that mission's `pixel_size` and checked against its `max_cutout_size`. Requests that exceed it return `422`.
 
