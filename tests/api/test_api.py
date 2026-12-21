@@ -11,7 +11,9 @@ from xml.etree import ElementTree as ET
 
 import fakeredis
 import pytest
+from celery.exceptions import TaskRevokedError
 from fastapi.testclient import TestClient
+from kombu.exceptions import OperationalError
 from vo_models.uws.types import ExecutionPhase
 from vo_models.voresource.types import UTCTimestamp
 
@@ -26,7 +28,7 @@ from fornax_cutouts.models.cutouts import CutoutResponse, FilenameLookupResponse
 from fornax_cutouts.models.metadata import FilenameRequest, MultiMissionCutoutRequest
 from fornax_cutouts.routes.v1.cutouts.async_uws import _owner_id_from_principal
 from fornax_cutouts.sources import AbstractMissionSource, MissionMetadata, cutout_registry
-from fornax_cutouts.utils.exceptions import SourceFileResolutionException
+from fornax_cutouts.utils.exceptions import SourceFileResolutionException, UnsupportedParameterError
 
 _SYNC_RA = 188.27856215089
 _SYNC_DEC = 82.56394517878
@@ -324,6 +326,7 @@ class TestSync:
         assert kwargs["mission"] == "sync"
         assert kwargs["output_dir"].endswith(f"cutouts/sync/{kwargs['job_id']}")
         assert call.kwargs["priority"] == 0
+        assert call.kwargs["expires"] == CONFIG.redis.timeout
         assert call.kwargs["task_id"].startswith(f"sync-single-{kwargs['job_id']}-")
 
     def test_color_preview(self, api):
@@ -349,6 +352,7 @@ class TestSync:
         assert kwargs["target"] == TargetPosition(_SYNC_RA, _SYNC_DEC)
         assert kwargs["size"] == {"x": _SYNC_SIZE, "y": _SYNC_SIZE, "units": "px"}
         assert call.kwargs["priority"] == 0
+        assert call.kwargs["expires"] == CONFIG.redis.timeout
         assert call.kwargs["task_id"].startswith("sync-color-")
 
     def test_single_cutout_timeout(self, api, monkeypatch):
@@ -362,6 +366,49 @@ class TestSync:
         )
         assert response.status_code == 504
         assert "did not complete" in response.json()["detail"]
+        result.revoke.assert_called_once_with(terminate=False)
+
+    def test_single_cutout_timeout_when_revoke_fails(self, api, monkeypatch, caplog):
+        monkeypatch.setattr(CONFIG.redis, "timeout", 0)
+        result = MagicMock(id="sync-task")
+        result.ready.return_value = False
+        result.revoke.side_effect = OperationalError("broker unavailable")
+        api.execute_cutout.apply_async.return_value = result
+
+        with TestClient(main_app, raise_server_exceptions=False) as client:
+            response = client.get(
+                "/api/v0/cutouts/sync/single",
+                params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
+            )
+
+        assert response.status_code == 504
+        assert "did not complete" in response.json()["detail"]
+        assert "broker unavailable" not in response.text
+        assert any(
+            record.event == "sync_cutout_revoke_failed" and record.task_id == "sync-task"
+            for record in caplog.records
+            if hasattr(record, "event")
+        )
+
+    def test_color_preview_timeout(self, api, monkeypatch):
+        monkeypatch.setattr(CONFIG.redis, "timeout", 0)
+        result = MagicMock()
+        result.ready.return_value = False
+        api.execute_color_preview.apply_async.return_value = result
+        response = api.client.get(
+            "/api/v0/cutouts/sync/color",
+            params={
+                "red": _SYNC_RED,
+                "green": _SYNC_GREEN,
+                "blue": _SYNC_BLUE,
+                "ra": _SYNC_RA,
+                "dec": _SYNC_DEC,
+                "size": _SYNC_SIZE,
+            },
+        )
+        assert response.status_code == 504
+        assert "did not complete" in response.json()["detail"]
+        result.revoke.assert_called_once_with(terminate=False)
 
     def test_single_cutout_source_file_not_found_returns_404(self, api):
         result = MagicMock()
@@ -375,17 +422,77 @@ class TestSync:
         assert response.status_code == 404
         assert response.json()["detail"] == f"Source file {_SYNC_FILENAME} could not be resolved"
 
+    def test_single_cutout_result_arriving_after_timeout_returns_504(self, api, monkeypatch):
+        monkeypatch.setattr(CONFIG.redis, "timeout", 0.01)
+        result = _celery_result(_SINGLE_CUTOUT_RESULT)
+
+        def late_result():
+            time.sleep(0.05)
+            return True
+
+        result.ready.side_effect = late_result
+        api.execute_cutout.apply_async.return_value = result
+        response = api.client.get(
+            "/api/v0/cutouts/sync/single",
+            params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
+        )
+        assert response.status_code == 504
+        result.get.assert_not_called()
+
+    def test_single_cutout_poll_failure_returns_500(self, api):
+        result = MagicMock()
+        result.ready.side_effect = TimeoutError("backend unavailable")
+        api.execute_cutout.apply_async.return_value = result
+        response = api.client.get(
+            "/api/v0/cutouts/sync/single",
+            params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
+        )
+        assert response.status_code == 500
+        assert response.json()["detail"] == "Cutout task failed"
+        result.revoke.assert_not_called()
+
+    def test_single_cutout_enqueue_failure_is_not_a_result_timeout(self, api):
+        api.execute_cutout.apply_async.side_effect = TimeoutError("broker unavailable")
+        with TestClient(main_app, raise_server_exceptions=False) as client:
+            response = client.get(
+                "/api/v0/cutouts/sync/single",
+                params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
+            )
+        assert response.status_code == 500
+        assert "broker unavailable" not in response.text
+
     def test_single_cutout_task_failure(self, api):
         result = MagicMock()
         result.ready.return_value = True
         result.get.side_effect = RuntimeError("celery failed")
         api.execute_cutout.apply_async.return_value = result
-        with pytest.raises(RuntimeError) as exc_info:
-            api.client.get(
-                "/api/v0/cutouts/sync/single",
-                params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
-            )
-        assert "celery failed" in str(exc_info.value)
+        response = api.client.get(
+            "/api/v0/cutouts/sync/single",
+            params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
+        )
+        assert response.status_code == 500
+        assert response.json()["detail"] == "Cutout task failed"
+        assert "celery failed" not in response.text
+
+    @pytest.mark.parametrize(
+        ("reason", "status_code", "detail"),
+        [
+            ("revoked", 500, "Cutout task was revoked"),
+            ("expired", 504, "Cutout task expired before starting"),
+        ],
+    )
+    def test_single_cutout_task_revoked(self, api, reason, status_code, detail):
+        result = MagicMock()
+        result.ready.return_value = True
+        result.get.side_effect = TaskRevokedError(reason)
+        api.execute_cutout.apply_async.return_value = result
+        response = api.client.get(
+            "/api/v0/cutouts/sync/single",
+            params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
+        )
+        assert response.status_code == status_code
+        assert response.json()["detail"] == detail
+        result.revoke.assert_not_called()
 
     def test_single_cutout_no_data_returns_204(self, api):
         api.execute_cutout.apply_async.return_value = _celery_result(None)
@@ -416,7 +523,7 @@ class TestSync:
         schema = api.client.get("/openapi.json").json()
         for path in ("/api/v0/cutouts/sync/single", "/api/v0/cutouts/sync/color"):
             responses = schema["paths"][path]["get"]["responses"]
-            assert {"204", "404", "504"}.issubset(responses)
+            assert {"204", "404", "500", "504"}.issubset(responses)
 
     def test_single_cutout_enqueues_off_loop(self, api, monkeypatch):
         recorded = _offloaded_funcs(monkeypatch)
@@ -699,6 +806,28 @@ class TestMetadata:
         assert response.status_code == 200
         call = cutout_registry.get_mission("fake_source").count_calls[-1]
         assert call["position"] == [TargetPosition(10.0, 20.0), TargetPosition(30.0, 40.0)]
+
+    @pytest.mark.parametrize(
+        ("method", "url", "form"),
+        [
+            ("get_filenames", "/api/v0/filenames", _MIXED_COUNT_FORM),
+            ("get_filenames", "/api/v0/filenames/fake_source", {"position": ["10.0, 20.0"], "filter": "z"}),
+            ("get_count", "/api/v0/filenames/count", _MIXED_COUNT_FORM),
+            ("get_count", "/api/v0/filenames/fake_source/count", {"position": ["10.0, 20.0"], "filter": "z"}),
+        ],
+    )
+    def test_unsupported_parameter_returns_400(self, api, monkeypatch, method, url, form):
+        def raise_unsupported(*args, **kwargs):
+            raise UnsupportedParameterError("filter", reason="'z' is not available", mission="fake_source")
+
+        monkeypatch.setattr(api.source, method, raise_unsupported)
+
+        response = api.client.post(url, data=form)
+
+        assert response.status_code == 400
+        assert response.json() == {
+            "detail": "Parameter 'filter' is not supported by mission 'fake_source': 'z' is not available"
+        }
 
 
 class TestRequestFormats:

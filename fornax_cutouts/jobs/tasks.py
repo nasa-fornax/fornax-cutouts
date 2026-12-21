@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 import astrocut
 from astropy.coordinates import SkyCoord
 from celery import Task
+from celery.result import AsyncResult
 from fsspec import AbstractFileSystem, filesystem
 from PIL import Image
 from vo_models.uws.types import ErrorType
@@ -32,6 +33,7 @@ from fornax_cutouts.utils.exceptions import (
     CutoutLimitExceededError,
     NoTasksRemainingInJobError,
     SourceFileResolutionException,
+    UnsupportedParameterError,
 )
 from fornax_cutouts.utils.target_resolver import resolve_positions
 from fornax_cutouts.utils.units import SizeSpec
@@ -51,7 +53,7 @@ SYNC_MISSIONS = ("sync", "sync_cutout")
 _PLACEHOLDER_MISSIONS = frozenset(("", *SYNC_MISSIONS))
 
 
-async def enqueue_task(task: Task | Callable[..., Any], **options: Any) -> Any:
+async def enqueue_task(task: Task | Callable[..., Any], **options: Any) -> AsyncResult:
     """Enqueue a Celery task asynchronously in a thread.
 
     apply_async() is a Redis call so we run it in a thread to avoid blocking the event loop
@@ -159,15 +161,35 @@ def schedule_job(
 
     total_jobs = 0
     mission_cutout_counts: defaultdict[str, int] = defaultdict(int)
+    unsupported_errors: list[UnsupportedParameterError] = []
 
     # Scan the job positions from the Redis list in batches and build the cutout descriptors.
     for positions in r.scan_job_positions():
         resolved_positions, _ = resolve_positions(positions)
 
-        target_fnames = cutout_registry.get_target_filenames(
-            position=resolved_positions,
-            mission_params=valid_mission_params,
-        )
+        # A mission that rejects its parameters is droppedand the rest of the job continues.
+        target_fnames = []
+        for mission in list(valid_mission_params):
+            try:
+                target_fnames.extend(
+                    cutout_registry.get_target_filenames(
+                        position=resolved_positions,
+                        mission_params={mission: valid_mission_params[mission]},
+                    )
+                )
+            except UnsupportedParameterError as exc:
+                del valid_mission_params[mission]
+                unsupported_errors.append(exc)
+                logger.warning(
+                    f"Mission {mission!r} dropped from job {job_id}: {exc}",
+                    extra={
+                        "event": "mission_unsupported_parameter",
+                        "job_id": job_id,
+                        "owner_id": owner_id,
+                        "mission": mission,
+                        "parameter": exc.parameter,
+                    },
+                )
 
         descriptors = []
         for target_fname in target_fnames:
@@ -202,6 +224,19 @@ def schedule_job(
             window_seconds=cutout_limit_window_seconds,
             limit_hit_info=limit_hit_info,
         )
+        # Every requested mission rejected its parameters.
+        if unsupported_errors and not valid_mission_params:
+            r.fail_job("; ".join(str(exc) for exc in unsupported_errors), ErrorType.FATAL)
+            logger.warning(
+                f"Job {job_id} failed: all missions have unsupported parameters",
+                extra={
+                    "event": "job_failed_unsupported_parameter",
+                    "job_id": job_id,
+                    "owner_id": owner_id,
+                    "missions": [exc.mission for exc in unsupported_errors],
+                },
+            )
+            return
         r.start_job()
         r.complete_job()
         gc.collect()  # force garbage collection to free up memory

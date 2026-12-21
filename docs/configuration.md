@@ -49,7 +49,7 @@ Nested under `CUTOUTS__REDIS__`.
 | `CUTOUTS__REDIS__PORT`       | `int`    | `6379`      | Redis server port.                                                                                                                       |
 | `CUTOUTS__REDIS__IS_CLUSTER` | `bool`   | `false`     | Set to `true` to use the Redis Cluster client instead of the standard client.                                                            |
 | `CUTOUTS__REDIS__USE_SSL`    | `bool`   | `false`     | Enable TLS for the Redis connection.                                                                                                     |
-| `CUTOUTS__REDIS__TIMEOUT`    | `float`  | `15.0`      | Connection timeout in seconds.                                                                                                           |
+| `CUTOUTS__REDIS__TIMEOUT`    | `float`  | `15.0`      | Sync cutout result wait and queue expiration, in seconds.                                                                               |
 | `CUTOUTS__REDIS__SEARCH_EN`  | `bool`   | `false`     | Enable RediSearch index for fast filtered job listing by phase and creation time. Requires the RediSearch module on your Redis instance. |
 
 ---

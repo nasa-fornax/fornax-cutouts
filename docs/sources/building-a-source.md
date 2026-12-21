@@ -89,6 +89,7 @@ class MyMissionSource(AbstractMissionSource):
 - Use `self._cast_list_parameter()` to normalize `filter` and `survey` from either a string or list to a list.
 - When a request omits `filter` or `survey`, the API does not pass them; your `get_filenames()` defaults apply.
 - Return an empty list if no files are found — never raise an exception for missing data.
+- Raise `UnsupportedParameterError` (from `fornax_cutouts.sources`) from `get_filenames()` or `get_count()` when a request uses a parameter or value your source cannot serve. The API returns it as a `400` with the message as `detail`; in an async job, that mission is dropped and logged while the other missions continue. The job only fails (with the messages as its UWS error summary) if every requested mission is dropped this way.
 - Optional `source_file_patterns` to allow sync cutouts to infer `mission` for logs and source resolution. The default (no patterns) stays `"sync"` and `color_preview`. Override `matches_source_file()` if globbing behavior needs customization. Async jobs pass mission explicitly and are not inferred.
 - Optional: override `resolve_source_file(source_file)` to translate a filename/identifier to the URL or path the worker should open (e.g. minting a short-lived presigned URL right before cutting). By default it returns `source_file` unchanged. Sync cutouts rely on `source_file_patterns` (or `matches_source_file()`) to infer the mission before calling this hook.
 
@@ -320,6 +321,7 @@ curl http://localhost:8000/api/v0/cutouts/async/{job_id}/phase
 - [ ] `metadata.name` matches the `register_source()` key
 - [ ] `get_filenames()` handles both `TargetPosition` and `Positions` input
 - [ ] `get_filenames()` returns an empty list (not an exception) when no files are found
+- [ ] Unsupported parameters or values raise `UnsupportedParameterError`
 - [ ] Optional: override `get_count()` if counting files is cheaper than returning the full list
 - [ ] Optional: override `resolve_source_file()` if filenames need resolution (e.g. presigned URLs) when the worker opens them
 - [ ] Optional: set `source_file_patterns` so sync cutouts can infer `mission` from the filename
