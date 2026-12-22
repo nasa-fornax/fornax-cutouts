@@ -22,7 +22,6 @@ class RedisConfig(BaseModel):
     port: int = 6379
     is_cluster: bool = False
     use_ssl: bool = False
-    timeout: float = 15.0
     search_en: bool = False
 
     @property
@@ -44,6 +43,25 @@ class WorkerConfig(BaseModel):
     prefetch_multiplier: int = 1
     max_tasks_per_child: int = 50
     batch_watchdog_timeout_minutes: int = 45
+
+
+class CutoutConfig(BaseModel):
+    large_pixel_area: int = 2000 * 2000
+    time_limit_seconds: float = 40.0
+    soft_time_limit_seconds: float | None = None
+    sync_timeout_seconds: float = 15.0
+
+    @model_validator(mode="after")
+    def validate_time_limit_and_soft_time_limit(self):
+        """
+        Validate the time limit is greater than the soft time limit.
+        If the soft time limit is not set, set it to 75% of the time limit.
+        """
+        if self.soft_time_limit_seconds is not None and self.soft_time_limit_seconds >= self.time_limit_seconds:
+            raise ValueError("soft_time_limit_seconds must be less than time_limit_seconds")
+        if self.soft_time_limit_seconds is None:
+            self.soft_time_limit_seconds = self.time_limit_seconds * 0.75
+        return self
 
 
 class StorageConfig(BaseModel):
@@ -83,6 +101,7 @@ class FornaxCutoutsConfig(BaseSettings):
     redis: RedisConfig = Field(default_factory=RedisConfig)
     worker: WorkerConfig = Field(default_factory=WorkerConfig)
     log: LoggingConfig = Field(default_factory=LoggingConfig)
+    cutout: CutoutConfig = Field(default_factory=CutoutConfig)
     cutout_limit: CutoutLimitConfig = Field(default_factory=CutoutLimitConfig)
 
     num_trusted_proxies: int = Field(default=0, ge=0)

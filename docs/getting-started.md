@@ -101,7 +101,7 @@ In a separate terminal:
 fornax-cutouts worker
 ```
 
-The worker connects to Redis and begins consuming from the `cutouts` and `high_mem` queues.
+The worker connects to Redis and begins consuming from the `cutouts`, `large_cutouts`, and `high_mem` queues.
 
 ---
 

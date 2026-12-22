@@ -228,9 +228,9 @@ def _set_job_result_counts(
     total=0,
 ):
     keys = RedisKeys(job_id)
-    redis.delete(keys.pending_tasks, keys.failed_tasks)
+    redis.delete(keys.pending_small_tasks, keys.pending_large_tasks, keys.failed_tasks)
     for _ in range(pending):
-        redis.rpush(keys.pending_tasks, "pending")
+        redis.rpush(keys.pending_small_tasks, "pending")
     for _ in range(failed):
         redis.rpush(keys.failed_tasks, "failed")
     redis.set(keys.queued_task_count, queued)
@@ -326,7 +326,8 @@ class TestSync:
         assert kwargs["mission"] == "sync"
         assert kwargs["output_dir"].endswith(f"cutouts/sync/{kwargs['job_id']}")
         assert call.kwargs["priority"] == 0
-        assert call.kwargs["expires"] == CONFIG.redis.timeout
+        assert call.kwargs["queue"] == "cutouts"
+        assert call.kwargs["expires"] == CONFIG.cutout.sync_timeout_seconds
         assert call.kwargs["task_id"].startswith(f"sync-single-{kwargs['job_id']}-")
 
     def test_color_preview(self, api):
@@ -352,11 +353,36 @@ class TestSync:
         assert kwargs["target"] == TargetPosition(_SYNC_RA, _SYNC_DEC)
         assert kwargs["size"] == {"x": _SYNC_SIZE, "y": _SYNC_SIZE, "units": "px"}
         assert call.kwargs["priority"] == 0
-        assert call.kwargs["expires"] == CONFIG.redis.timeout
+        assert call.kwargs["queue"] == "cutouts"
+        assert call.kwargs["expires"] == CONFIG.cutout.sync_timeout_seconds
         assert call.kwargs["task_id"].startswith("sync-color-")
 
+    def test_single_cutout_large_routes_to_large_queue(self, api, monkeypatch):
+        monkeypatch.setattr(CONFIG.cutout, "large_pixel_area", 1)
+        monkeypatch.setattr("fornax_cutouts.jobs.routing.get_pool_size_for_queue", lambda queue: 1)
+        response = api.client.get(
+            "/api/v0/cutouts/sync/single",
+            params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
+        )
+        assert response.status_code == 200
+        call = api.execute_cutout.apply_async.call_args
+        assert call.kwargs["queue"] == "large_cutouts"
+        assert call.kwargs["priority"] == 0
+
+    def test_single_cutout_large_falls_back_to_high_mem(self, api, monkeypatch):
+        monkeypatch.setattr(CONFIG.cutout, "large_pixel_area", 1)
+        monkeypatch.setattr("fornax_cutouts.jobs.routing.get_pool_size_for_queue", lambda queue: 0)
+        response = api.client.get(
+            "/api/v0/cutouts/sync/single",
+            params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
+        )
+        assert response.status_code == 200
+        call = api.execute_cutout.apply_async.call_args
+        assert call.kwargs["queue"] == "high_mem"
+        assert call.kwargs["priority"] == 2
+
     def test_single_cutout_timeout(self, api, monkeypatch):
-        monkeypatch.setattr(CONFIG.redis, "timeout", 0)
+        monkeypatch.setattr(CONFIG.cutout, "sync_timeout_seconds", 0)
         result = MagicMock()
         result.ready.return_value = False
         api.execute_cutout.apply_async.return_value = result
@@ -369,7 +395,7 @@ class TestSync:
         result.revoke.assert_called_once_with(terminate=False)
 
     def test_single_cutout_timeout_when_revoke_fails(self, api, monkeypatch, caplog):
-        monkeypatch.setattr(CONFIG.redis, "timeout", 0)
+        monkeypatch.setattr(CONFIG.cutout, "sync_timeout_seconds", 0)
         result = MagicMock(id="sync-task")
         result.ready.return_value = False
         result.revoke.side_effect = OperationalError("broker unavailable")
@@ -391,7 +417,7 @@ class TestSync:
         )
 
     def test_color_preview_timeout(self, api, monkeypatch):
-        monkeypatch.setattr(CONFIG.redis, "timeout", 0)
+        monkeypatch.setattr(CONFIG.cutout, "sync_timeout_seconds", 0)
         result = MagicMock()
         result.ready.return_value = False
         api.execute_color_preview.apply_async.return_value = result
@@ -423,7 +449,7 @@ class TestSync:
         assert response.json()["detail"] == f"Source file {_SYNC_FILENAME} could not be resolved"
 
     def test_single_cutout_result_arriving_after_timeout_returns_504(self, api, monkeypatch):
-        monkeypatch.setattr(CONFIG.redis, "timeout", 0.01)
+        monkeypatch.setattr(CONFIG.cutout, "sync_timeout_seconds", 0.01)
         result = _celery_result(_SINGLE_CUTOUT_RESULT)
 
         def late_result():

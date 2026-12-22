@@ -11,8 +11,16 @@ from celery import Celery
 from celery.backends.base import Backend
 from vo_models.uws.types import ErrorType, ExecutionPhase
 
-from fornax_cutouts.jobs.redis import TOTAL_PENDING_TASKS_KEY, AsyncRedisCutoutJob, RedisKeys, SyncRedisCutoutJob
-from fornax_cutouts.jobs.tasks import batch_watchdog, execute_color_preview, execute_cutout, schedule_job
+from fornax_cutouts.config import CONFIG
+from fornax_cutouts.constants import CUTOUTS_QUEUE, LARGE_CUTOUTS_QUEUE
+from fornax_cutouts.jobs.redis import (
+    TOTAL_PENDING_LARGE_CUTOUTS_KEY,
+    TOTAL_PENDING_SMALL_CUTOUTS_KEY,
+    AsyncRedisCutoutJob,
+    RedisKeys,
+    SyncRedisCutoutJob,
+)
+from fornax_cutouts.jobs.tasks import batch_cutouts, batch_watchdog, execute_color_preview, execute_cutout, schedule_job
 from fornax_cutouts.models.base import TargetPosition
 from fornax_cutouts.models.cutouts import FilenameLookupResponse, FilenameWithMetadata
 from fornax_cutouts.sources import AbstractMissionSource, MissionMetadata, cutout_registry
@@ -50,10 +58,10 @@ class TestBatchWatchdog:
 
         batch_watchdog.run(job_id=job_id, batch_num=1, expected_count=3)
 
-        pending = [json.loads(raw) for raw in sync_redis.lrange(keys.pending_tasks, 0, -1)]
+        pending = [json.loads(raw) for raw in sync_redis.lrange(keys.pending_small_tasks, 0, -1)]
         assert pending == [descriptors[1], descriptors[2]]
         assert int(sync_redis.get(keys.queued_task_count)) == 0
-        assert int(sync_redis.get(TOTAL_PENDING_TASKS_KEY)) == 2
+        assert int(sync_redis.get(TOTAL_PENDING_SMALL_CUTOUTS_KEY)) == 2
         assert SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id).get_batch_outstanding(1) == 0
         mock_write_results.apply_async.assert_called_once_with(
             kwargs={"job_id": job_id, "batch_num": 1},
@@ -75,16 +83,37 @@ class TestBatchWatchdog:
 
         batch_watchdog.run(job_id=job_id, batch_num=1, expected_count=2)
 
-        pending = [json.loads(raw) for raw in sync_redis.lrange(keys.pending_tasks, 0, -1)]
+        pending = [json.loads(raw) for raw in sync_redis.lrange(keys.pending_small_tasks, 0, -1)]
         assert pending == [descriptors[1]]
         assert int(sync_redis.get(keys.executing_task_count)) == 0
-        assert int(sync_redis.get(TOTAL_PENDING_TASKS_KEY)) == 1
+        assert int(sync_redis.get(TOTAL_PENDING_SMALL_CUTOUTS_KEY)) == 1
         assert SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id).get_batch_outstanding(1) == 0
         mock_revoke.assert_called_once_with(f"execute_cutout-{job_id}-1-1", terminate=True)
         mock_write_results.apply_async.assert_called_once_with(
             kwargs={"job_id": job_id, "batch_num": 1},
             task_id=f"write_results-{job_id}-1",
         )
+
+    def test_requeues_large_stranded_tasks(self, mock_redis_factory, mock_write_results, sync_redis, job_id):
+        mock_redis_factory.return_value = sync_redis
+        keys = RedisKeys(job_id)
+        descriptors = [
+            descriptor(job_id, "a.fits") | {"queue": LARGE_CUTOUTS_QUEUE},
+            descriptor(job_id, "b.fits") | {"queue": LARGE_CUTOUTS_QUEUE},
+        ]
+        _store_batch_descriptors(sync_redis, job_id, 1, descriptors)
+        sync_redis.delete(keys.batch_started(1))
+        sync_redis.set(keys.batch_outstanding(1), 1)
+        sync_redis.set(keys.queued_task_count, 1)
+        sync_redis.hset(keys.batch_results(1), "0", '{"mission": "test"}')
+
+        batch_watchdog.run(job_id=job_id, batch_num=1, expected_count=2)
+
+        pending = [json.loads(raw) for raw in sync_redis.lrange(keys.pending_large_tasks, 0, -1)]
+        assert pending == [descriptors[1]]
+        assert sync_redis.llen(keys.pending_small_tasks) == 0
+        assert int(sync_redis.get(TOTAL_PENDING_LARGE_CUTOUTS_KEY)) == 1
+        mock_write_results.apply_async.assert_called_once()
 
 
 class _UnsupportedFilterSource(AbstractMissionSource):
@@ -144,7 +173,9 @@ def test_schedule_job_fails_when_every_mission_has_unsupported_parameter(
         "Parameter 'filter' is not supported by mission 'unsupported': 'g' is not available"
     )
     assert error_summary["type"] == ErrorType.FATAL
-    assert sync_redis.llen(RedisKeys(unsupported_job_id).pending_tasks) == 0
+    keys = RedisKeys(unsupported_job_id)
+    assert sync_redis.llen(keys.pending_small_tasks) == 0
+    assert sync_redis.llen(keys.pending_large_tasks) == 0
     mock_batch_cutouts.apply_async.assert_not_called()
 
 
@@ -290,6 +321,82 @@ def test_schedule_job_drops_mission_with_unsupported_parameter(
 
     job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=mixed_job_id)
     assert job.get_job_phase() != ExecutionPhase.ERROR
-    pending = [json.loads(raw) for raw in sync_redis.lrange(RedisKeys(mixed_job_id).pending_tasks, 0, -1)]
+    pending = [json.loads(raw) for raw in sync_redis.lrange(RedisKeys(mixed_job_id).pending_small_tasks, 0, -1)]
     assert [task["mission"] for task in pending] == ["supported"]
     mock_batch_cutouts.apply_async.assert_called_once()
+
+
+@patch("fornax_cutouts.jobs.tasks.batch_cutouts")
+@patch("fornax_cutouts.jobs.tasks.redis_client_factory")
+def test_schedule_job_splits_large_cutouts_onto_large_pending_queue(
+    mock_redis_factory, mock_batch_cutouts, sync_redis, unsupported_source, mixed_job_id, monkeypatch
+):
+    mock_redis_factory.return_value = sync_redis
+    monkeypatch.setattr(CONFIG.cutout, "large_pixel_area", 1)
+
+    schedule_job.run(job_id=mixed_job_id)
+
+    keys = RedisKeys(mixed_job_id)
+    pending_large = [json.loads(raw) for raw in sync_redis.lrange(keys.pending_large_tasks, 0, -1)]
+    assert [task["mission"] for task in pending_large] == ["supported"]
+    assert sync_redis.llen(keys.pending_small_tasks) == 0
+    mock_batch_cutouts.apply_async.assert_called_once()
+
+
+@patch("fornax_cutouts.jobs.tasks.batch_watchdog")
+@patch("fornax_cutouts.jobs.tasks.execute_cutout")
+@patch("fornax_cutouts.jobs.tasks.cutout_workers_available", return_value=(1, 1))
+@patch("fornax_cutouts.jobs.tasks.redis_client_factory")
+def test_batch_cutouts_dispatches_small_and_large_queues(
+    mock_redis_factory,
+    _mock_workers,
+    mock_execute_cutout,
+    mock_watchdog,
+    sync_redis,
+    job_id,
+):
+    mock_redis_factory.return_value = sync_redis
+    job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
+    job.push_pending_tasks(
+        [descriptor(job_id, "small.fits") | {"mission": "test", "output_dir": "/tmp/out"}],
+        [descriptor(job_id, "large.fits") | {"mission": "test", "output_dir": "/tmp/out"}],
+    )
+
+    batch_cutouts.run(job_id=job_id, batch_num=1)
+
+    queues = [call.kwargs["queue"] for call in mock_execute_cutout.apply_async.call_args_list]
+    assert queues == [CUTOUTS_QUEUE, LARGE_CUTOUTS_QUEUE]
+    mock_watchdog.apply_async.assert_called_once()
+
+
+@patch("fornax_cutouts.jobs.tasks.cutout_workers_available", return_value=(0, 0))
+@patch("fornax_cutouts.jobs.tasks.redis_client_factory")
+def test_batch_cutouts_retries_when_no_capacity(mock_redis_factory, _mock_workers, sync_redis, job_id):
+    mock_redis_factory.return_value = sync_redis
+    job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
+    job.push_pending_tasks([descriptor(job_id, "small.fits")])
+
+    with pytest.raises(Exception) as exc_info:
+        batch_cutouts.run(job_id=job_id, batch_num=1)
+
+    assert exc_info.value.__class__.__name__ == "Retry"
+    assert job.get_job_phase() != ExecutionPhase.ERROR
+    assert sync_redis.llen(RedisKeys(job_id).pending_small_tasks) == 1
+
+
+@patch("fornax_cutouts.jobs.tasks.cutout_workers_available", return_value=(0, 0))
+@patch("fornax_cutouts.jobs.tasks.redis_client_factory")
+def test_batch_cutouts_fails_job_after_max_capacity_retries(mock_redis_factory, _mock_workers, sync_redis, job_id):
+    mock_redis_factory.return_value = sync_redis
+    job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
+    job.push_pending_tasks([descriptor(job_id, "small.fits")])
+    batch_cutouts.push_request(retries=3)
+    try:
+        batch_cutouts.run(job_id=job_id, batch_num=1)
+    finally:
+        batch_cutouts.pop_request()
+
+    assert job.get_job_phase() == ExecutionPhase.ERROR
+    error_summary = sync_redis.json().get(RedisKeys(job_id).uws, "$.error_summary")[0]
+    assert error_summary["type"] == ErrorType.TRANSIENT
+    assert sync_redis.llen(RedisKeys(job_id).pending_small_tasks) == 0

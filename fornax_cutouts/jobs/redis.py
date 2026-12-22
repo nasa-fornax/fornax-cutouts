@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -11,6 +12,8 @@ from redis import RedisCluster as SyncRedisCluster
 from redis import ResponseError
 from redis.asyncio import Redis as AsyncRedisClient
 from redis.asyncio import RedisCluster as AsyncRedisCluster
+from redis.client import Pipeline as SyncPipeline
+from redis.cluster import ClusterPipeline as SyncClusterPipeline
 from redis.commands.json.path import Path
 from redis.commands.search.field import NumericField, TagField
 from redis.commands.search.index_definition import IndexDefinition, IndexType
@@ -21,8 +24,13 @@ from vo_models.voresource.types import UTCTimestamp
 
 from fornax_cutouts.auth.registry import _UNKNOWN_CLIENT_BUCKET
 from fornax_cutouts.config import CONFIG
+from fornax_cutouts.constants import CUTOUTS_QUEUE, LARGE_CUTOUTS_QUEUE
 from fornax_cutouts.models.uws import create_job_summary, create_parameters
-from fornax_cutouts.utils.exceptions import CutoutJobNotFoundError, NoTasksRemainingInJobError
+from fornax_cutouts.utils.exceptions import (
+    CutoutJobNotFoundError,
+    NoTasksRemainingInJobError,
+    TasksSchedulingDifferedError,
+)
 from fornax_cutouts.utils.logging import get_logger
 from fornax_cutouts.utils.pagination import get_pagination_metadata
 
@@ -39,8 +47,11 @@ _UWS_INDEX_FIELDS = [
     NumericField("$.has_owner", as_name="has_owner"),
 ]
 _TAG_SPECIAL_CHARS = set(",.<>{}[]\"':;!@#$%^&*()-+=~|\\/ ")
-TOTAL_PENDING_TASKS_KEY = f"{CONFIG.worker.redis_prefix}:total_pending_tasks"
+
+TOTAL_PENDING_SMALL_CUTOUTS_KEY = f"{CONFIG.worker.redis_prefix}:total_pending_small_cutouts"
+TOTAL_PENDING_LARGE_CUTOUTS_KEY = f"{CONFIG.worker.redis_prefix}:total_pending_large_cutouts"
 CUTOUT_LIMIT_PREFIX = f"{CONFIG.worker.redis_prefix}:cutout_limit"
+
 POSITIONS_BATCH_SIZE = 100_000
 
 TERMINAL_PHASES = [
@@ -76,8 +87,12 @@ class RedisKeys:
         return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:cutout_limit_window_seconds"
 
     @property
-    def pending_tasks(self):
-        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:pending_tasks"
+    def pending_small_tasks(self):
+        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:pending_small_tasks"
+
+    @property
+    def pending_large_tasks(self):
+        return f"{CUTOUT_JOB_PREFIX}:{self.job_id}:pending_large_tasks"
 
     @property
     def failed_tasks(self):
@@ -124,7 +139,8 @@ class RedisKeys:
         return [
             self.uws,
             self.positions,
-            self.pending_tasks,
+            self.pending_small_tasks,
+            self.pending_large_tasks,
             self.failed_tasks,
             self.cutout_limit_identity,
             self.cutout_limit_max,
@@ -166,15 +182,6 @@ class CutoutLimitKeys:
         return f"{CUTOUT_LIMIT_PREFIX}:{{{self.identity}}}:counts"
 
 
-def recalculate_total_pending_tasks(redis_client: SyncRedisClient | SyncRedisCluster) -> int:
-    """Sum pending-task queue lengths across jobs and reset the global metric key."""
-    total = 0
-    for key in redis_client.scan_iter(match=f"{CUTOUT_JOB_PREFIX}:*:pending_tasks", count=500):
-        total += redis_client.llen(key)
-    redis_client.set(TOTAL_PENDING_TASKS_KEY, total)
-    return total
-
-
 def async_redis_client_factory():
     if CONFIG.redis.is_cluster:
         redis_client = AsyncRedisCluster(**CONFIG.redis.connection_kwargs, decode_responses=True)
@@ -191,6 +198,15 @@ def sync_redis_client_factory():
         redis_client = SyncRedisClient(**CONFIG.redis.connection_kwargs, decode_responses=True)
 
     return redis_client
+
+
+@contextmanager
+def use_pipeline(
+    redis_client: SyncRedisClient | SyncRedisCluster,
+    pipe: SyncPipeline | SyncClusterPipeline | None = None,
+):
+    use_client = redis_client.pipeline() if pipe is None else pipe
+    yield use_client
 
 
 def setup_index(redis_client: SyncRedisClient | SyncRedisCluster):
@@ -481,7 +497,8 @@ class AsyncRedisCutoutJob:
             pipe.set(self.__keys.completed_task_count, 0)
             pipe.set(self.__keys.skipped_task_count, 0)
             pipe.set(self.__keys.current_batch_num, 0)
-            pipe.delete(self.__keys.pending_tasks)
+            pipe.delete(self.__keys.pending_small_tasks)
+            pipe.delete(self.__keys.pending_large_tasks)
             pipe.delete(self.__keys.failed_tasks)
             pipe.set(self.__keys.cutout_limit_identity, identity)
             if cutout_limit is not None:
@@ -532,7 +549,8 @@ class AsyncRedisCutoutJob:
         """
         await self.ensure_exists(owner_id=owner_id)
         async with self.__redis_client.pipeline() as pipe:
-            pipe.llen(self.__keys.pending_tasks)
+            pipe.llen(self.__keys.pending_small_tasks)
+            pipe.llen(self.__keys.pending_large_tasks)
             pipe.get(self.__keys.queued_task_count)
             pipe.get(self.__keys.executing_task_count)
             pipe.get(self.__keys.completed_task_count)
@@ -541,7 +559,8 @@ class AsyncRedisCutoutJob:
             pipe.get(self.__keys.total_task_count)
 
             (
-                pending_tasks,
+                pending_small_tasks,
+                pending_large_tasks,
                 queued_tasks,
                 executing_tasks,
                 completed_tasks,
@@ -550,7 +569,8 @@ class AsyncRedisCutoutJob:
                 total_tasks,
             ) = await pipe.execute()
 
-        pending_tasks = int(pending_tasks) if pending_tasks else 0
+        pending_small_tasks = int(pending_small_tasks) if pending_small_tasks else 0
+        pending_large_tasks = int(pending_large_tasks) if pending_large_tasks else 0
         queued_tasks = int(queued_tasks) if queued_tasks else 0
         executing_tasks = int(executing_tasks) if executing_tasks else 0
         completed_tasks = int(completed_tasks) if completed_tasks else 0
@@ -559,7 +579,7 @@ class AsyncRedisCutoutJob:
         total_tasks = int(total_tasks) if total_tasks else 0
 
         return {
-            "pending_jobs": pending_tasks,
+            "pending_jobs": pending_small_tasks + pending_large_tasks,
             "queued_jobs": queued_tasks,
             "executing_jobs": executing_tasks,
             "completed_jobs": completed_tasks,
@@ -810,7 +830,11 @@ class SyncRedisCutoutJob:
         """
         self.__set_time(time_field="end_time")
 
-    def push_pending_tasks(self, all_task_kwargs: list[dict]):
+    def push_pending_tasks(
+        self,
+        all_small_task_kwargs: list[dict] | None = None,
+        all_large_task_kwargs: list[dict] | None = None,
+    ):
         """
         Append serialized task descriptors to the pending-tasks queue.
 
@@ -821,13 +845,31 @@ class SyncRedisCutoutJob:
         Args:
             all_task_kwargs (list[dict]): Task descriptor dicts to enqueue.
         """
-        all_tasks = [json_dumps_with_encoders(task_kwargs) for task_kwargs in all_task_kwargs]
-        with self.__redis_client.pipeline() as pipe:
-            pipe.rpush(self.__keys.pending_tasks, *all_tasks)
-            self.__expire(pipe, self.__keys.pending_tasks)
+        all_small_tasks = (
+            [json_dumps_with_encoders(task_kwargs) for task_kwargs in all_small_task_kwargs]
+            if all_small_task_kwargs
+            else []
+        )
+        all_large_tasks = (
+            [json_dumps_with_encoders(task_kwargs) for task_kwargs in all_large_task_kwargs]
+            if all_large_task_kwargs
+            else []
+        )
+
+        with use_pipeline(self.__redis_client) as pipe:
+            if all_small_tasks:
+                pipe.rpush(self.__keys.pending_small_tasks, *all_small_tasks)
+            if all_large_tasks:
+                pipe.rpush(self.__keys.pending_large_tasks, *all_large_tasks)
+            self.increment_total_pending_tasks(
+                small_amount=len(all_small_tasks),
+                large_amount=len(all_large_tasks),
+                pipeline=pipe,
+            )
+            self.__expire(pipe, self.__keys.pending_small_tasks, self.__keys.pending_large_tasks)
             pipe.execute()
 
-    def clear_pending_tasks(self) -> int:
+    def clear_pending_tasks(self) -> tuple[int, int]:
         """
         Discard all not-yet-dispatched pending tasks for this job.
 
@@ -835,14 +877,16 @@ class SyncRedisCutoutJob:
         ``fail_job`` is a candidate to join this pipeline.
 
         Returns:
-            int: Number of tasks removed from the pending queue.
+            tuple[int, int]: Number of small and large tasks removed from the pending queues.
         """
         with self.__redis_client.pipeline() as pipe:
-            pipe.llen(self.__keys.pending_tasks)
-            pipe.delete(self.__keys.pending_tasks)
-            count = pipe.execute()[0]
+            pipe.llen(self.__keys.pending_small_tasks)
+            pipe.llen(self.__keys.pending_large_tasks)
+            pipe.delete(self.__keys.pending_small_tasks)
+            pipe.delete(self.__keys.pending_large_tasks)
+            pending_small_tasks, pending_large_tasks, _, _ = pipe.execute()
 
-        return count
+        return pending_small_tasks, pending_large_tasks
 
     def set_total_task_count(self, total_count: int):
         """
@@ -895,28 +939,55 @@ class SyncRedisCutoutJob:
         """
         return self.__redis_client.decrby(self.__keys.executing_task_count, amount)
 
-    def increment_total_pending_tasks(self, amount: int = 1):
+    def increment_total_pending_tasks(
+        self,
+        small_amount: int = 0,
+        large_amount: int = 0,
+        pipeline: SyncPipeline | SyncClusterPipeline | None = None,
+    ) -> None:
         """
         Increment the global pending-tasks metric across all jobs.
 
-        Pipeline consolidation: candidate for ``set_total_task_count`` (schedule path)
-        and ``push_pending_tasks`` (batch-watchdog requeue path).
-
         Args:
-            amount (int): Number to add to the global counter.
+            small_amount (int): Number to add to the global counter.
+            large_amount (int): Number to add to the global counter.
         """
-        self.__redis_client.incrby(TOTAL_PENDING_TASKS_KEY, amount)
+        if small_amount <= 0 and large_amount <= 0:
+            return
 
-    def decrement_total_pending_tasks(self, amount: int = 1):
+        with use_pipeline(self.__redis_client, pipeline) as pipe:
+            if small_amount > 0:
+                pipe.incrby(TOTAL_PENDING_SMALL_CUTOUTS_KEY, small_amount)
+            if large_amount > 0:
+                pipe.incrby(TOTAL_PENDING_LARGE_CUTOUTS_KEY, large_amount)
+
+            if pipeline is None:
+                pipe.execute()
+
+    def decrement_total_pending_tasks(
+        self,
+        small_amount: int = 0,
+        large_amount: int = 0,
+        pipeline: SyncPipeline | SyncClusterPipeline | None = None,
+    ) -> None:
         """
         Decrement the global pending-tasks metric across all jobs.
 
-        Pipeline consolidation: candidate for ``fail_job``.
-
         Args:
-            amount (int): Number to subtract from the global counter.
+            small_amount (int): Number to subtract from the global counter.
+            large_amount (int): Number to subtract from the global counter.
         """
-        self.__redis_client.decrby(TOTAL_PENDING_TASKS_KEY, amount)
+        if small_amount <= 0 and large_amount <= 0:
+            return
+
+        with use_pipeline(self.__redis_client, pipeline) as pipe:
+            if small_amount > 0:
+                pipe.decrby(TOTAL_PENDING_SMALL_CUTOUTS_KEY, small_amount)
+            if large_amount > 0:
+                pipe.decrby(TOTAL_PENDING_LARGE_CUTOUTS_KEY, large_amount)
+
+            if pipeline is None:
+                pipe.execute()
 
     def get_batch_outstanding(self, batch_num: int) -> int:
         """
@@ -1142,8 +1213,8 @@ class SyncRedisCutoutJob:
         )
         self.update_job_phase(ExecutionPhase.ERROR)
         self.set_end_time()
-        cleared = self.clear_pending_tasks()
-        self.decrement_total_pending_tasks(cleared)
+        cleared_small, cleared_large = self.clear_pending_tasks()
+        self.decrement_total_pending_tasks(cleared_small, cleared_large)
 
     def get_job_result_status(self):
         """
@@ -1157,7 +1228,8 @@ class SyncRedisCutoutJob:
             and ``total_jobs``.
         """
         with self.__redis_client.pipeline() as pipe:
-            pipe.llen(self.__keys.pending_tasks)
+            pipe.llen(self.__keys.pending_small_tasks)
+            pipe.llen(self.__keys.pending_large_tasks)
             pipe.get(self.__keys.queued_task_count)
             pipe.get(self.__keys.executing_task_count)
             pipe.get(self.__keys.completed_task_count)
@@ -1165,11 +1237,19 @@ class SyncRedisCutoutJob:
             pipe.llen(self.__keys.failed_tasks)
             pipe.get(self.__keys.total_task_count)
 
-            pending_tasks, queued_tasks, executing_tasks, completed_tasks, skipped_tasks, failed_tasks, total_tasks = (
-                pipe.execute()
-            )
+            (
+                pending_small_tasks,
+                pending_large_tasks,
+                queued_tasks,
+                executing_tasks,
+                completed_tasks,
+                skipped_tasks,
+                failed_tasks,
+                total_tasks,
+            ) = pipe.execute()
 
-        pending_tasks = int(pending_tasks) if pending_tasks else 0
+        pending_small_tasks = int(pending_small_tasks) if pending_small_tasks else 0
+        pending_large_tasks = int(pending_large_tasks) if pending_large_tasks else 0
         queued_tasks = int(queued_tasks) if queued_tasks else 0
         executing_tasks = int(executing_tasks) if executing_tasks else 0
         completed_tasks = int(completed_tasks) if completed_tasks else 0
@@ -1178,7 +1258,7 @@ class SyncRedisCutoutJob:
         total_tasks = int(total_tasks) if total_tasks else 0
 
         return {
-            "pending_jobs": pending_tasks,
+            "pending_jobs": pending_small_tasks + pending_large_tasks,
             "queued_jobs": queued_tasks,
             "executing_jobs": executing_tasks,
             "completed_jobs": completed_tasks,
@@ -1200,7 +1280,12 @@ class SyncRedisCutoutJob:
         """
         self.__redis_client.delete(*self.__keys.batch_keys(batch_num))
 
-    def prepare_batch(self, batch_num: int, batch_size: int):
+    def prepare_batch(
+        self,
+        batch_num: int,
+        small_batch_size: int,
+        large_batch_size: int,
+    ) -> tuple[list[dict], list[dict]]:
         """
         Pop pending tasks and initialize Redis state for a new batch.
 
@@ -1217,22 +1302,52 @@ class SyncRedisCutoutJob:
         Returns:
             list[dict]: Task descriptor dicts for the batch.
         """
-        batch_tasks = self.__redis_client.lpop(self.__keys.pending_tasks, batch_size) or []
+        with self.__redis_client.pipeline() as pipe:
+            pipe.llen(self.__keys.pending_small_tasks)
+            pipe.llen(self.__keys.pending_large_tasks)
+            remaining_small_tasks, remaining_large_tasks = pipe.execute()
 
-        if not batch_tasks:
+        # No tasks remaining
+        if remaining_small_tasks == 0 and remaining_large_tasks == 0:
             self.delete_batch_keys(batch_num)
             raise NoTasksRemainingInJobError(self.job_id)
 
-        batch_tasks = [json.loads(task_kwargs) for task_kwargs in batch_tasks]
-        num_descriptors = len(batch_tasks)
+        # Cannot schedule any pending tasks, raise an error. This occurs when:
+        # 1. No small tasks remaining, large tasks remaining and no capacity to fulfill them.
+        # 2. Same as 1 but flipped queues
+        # 3. Both queues are pending but no capacity to fulfill them.
+        work_blocked = (
+            (not remaining_small_tasks and remaining_large_tasks and not large_batch_size)
+            or (remaining_small_tasks and not small_batch_size and not remaining_large_tasks)
+            or (remaining_small_tasks and not small_batch_size and remaining_large_tasks and not large_batch_size)
+        )
+
+        if work_blocked:
+            raise TasksSchedulingDifferedError(self.job_id, remaining_small_tasks, remaining_large_tasks)
+
+        small_batch_tasks = self.__redis_client.lpop(self.__keys.pending_small_tasks, small_batch_size) or []
+        large_batch_tasks = self.__redis_client.lpop(self.__keys.pending_large_tasks, large_batch_size) or []
+
+        small_batch_tasks = [json.loads(task_kwargs) | {"queue": CUTOUTS_QUEUE} for task_kwargs in small_batch_tasks]
+        large_batch_tasks = [
+            json.loads(task_kwargs) | {"queue": LARGE_CUTOUTS_QUEUE} for task_kwargs in large_batch_tasks
+        ]
+
+        num_descriptors = len(small_batch_tasks) + len(large_batch_tasks)
+        if num_descriptors == 0:
+            raise TasksSchedulingDifferedError(self.job_id, remaining_small_tasks, remaining_large_tasks)
 
         self.delete_batch_keys(batch_num)
         with self.__redis_client.pipeline() as pipe:
-            pipe.decrby(TOTAL_PENDING_TASKS_KEY, num_descriptors)
+            self.decrement_total_pending_tasks(
+                small_amount=len(small_batch_tasks),
+                large_amount=len(large_batch_tasks),
+                pipeline=pipe,
+            )
             pipe.incrby(self.__keys.queued_task_count, num_descriptors)
             pipe.set(self.__keys.batch_outstanding(batch_num), num_descriptors)
-            pipe.set(self.__keys.batch_descriptors(batch_num), json.dumps(batch_tasks))
+            pipe.set(self.__keys.batch_descriptors(batch_num), json.dumps(small_batch_tasks + large_batch_tasks))
             self.__expire(pipe, self.__keys.batch_outstanding(batch_num), self.__keys.batch_descriptors(batch_num))
             pipe.execute()
 
-        return batch_tasks
+        return small_batch_tasks, large_batch_tasks

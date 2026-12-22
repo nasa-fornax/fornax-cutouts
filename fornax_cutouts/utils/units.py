@@ -42,13 +42,13 @@ class SizeSpec(BaseModel):
         return u.Quantity([self.x, self.y], _UNIT_MAP[self.units])
 
 
-def to_pixels(value: float, units: str, plate_scale_arcsec: float) -> int:
+def to_pixels(value: float, units: str, plate_scale_arcsec: float | None = None) -> int:
     """Convert a size in the given units to an integer pixel count.
 
     Args:
         value: The magnitude of the size.
         units: One of "px", "s" (arcsec), "m" (arcmin), "d" (deg).
-        plate_scale_arcsec: Mission plate scale in arcsec/pixel.
+        plate_scale_arcsec: Mission plate scale in arcsec/pixel. Optional for pixel sizes.
 
     Returns:
         int: Size in pixels, rounded to the nearest integer.
@@ -62,13 +62,42 @@ def to_pixels(value: float, units: str, plate_scale_arcsec: float) -> int:
     if astropy_unit is u.pix:
         return round(quantity.value)
 
+    if plate_scale_arcsec is None or plate_scale_arcsec <= 0:
+        raise ValueError("Plate scale must be positive to convert angular sizes to pixels")
+
     arcsec = quantity.to(u.arcsec).value
     return round(arcsec / plate_scale_arcsec)
 
 
-def size_spec_to_pixels(spec: SizeSpec, plate_scale_arcsec: float) -> tuple[int, int]:
-    """Resolve a SizeSpec to an (x_px, y_px) tuple for a given mission plate scale."""
+def size_spec_to_pixels(spec: SizeSpec | dict, plate_scale_arcsec: float | None = None) -> tuple[int, int]:
+    """Resolve a SizeSpec to an (x_px, y_px) tuple for a given mission plate scale.
+
+    Args:
+        spec: SizeSpec or dict.
+        plate_scale_arcsec: Mission plate scale in arcsec/pixel. Optional for pixel sizes.
+
+    Returns:
+        tuple[int, int]: (x_px, y_px) tuple.
+    """
+    spec = spec if isinstance(spec, SizeSpec) else SizeSpec.model_validate(spec)
     return (
         to_pixels(spec.x, spec.units, plate_scale_arcsec),
         to_pixels(spec.y, spec.units, plate_scale_arcsec),
     )
+
+
+def size_spec_to_pixel_area(spec: SizeSpec | dict, plate_scale_arcsec: float | None = None) -> int | None:
+    """Resolve a SizeSpec to a pixel area for a given mission plate scale.
+
+    Args:
+        spec: SizeSpec or dict.
+        plate_scale_arcsec: Mission plate scale in arcsec/pixel. Optional for pixel sizes.
+
+    Returns:
+        int | None: Pixel area. None when the size is angular and no plate scale is given.
+    """
+    spec = spec if isinstance(spec, SizeSpec) else SizeSpec.model_validate(spec)
+    if spec.units != "px" and plate_scale_arcsec is None:
+        return None
+    x_px, y_px = size_spec_to_pixels(spec, plate_scale_arcsec)
+    return x_px * y_px

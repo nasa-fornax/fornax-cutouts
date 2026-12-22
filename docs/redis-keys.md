@@ -4,9 +4,10 @@ All keys in this document are prefixed with `{CONFIG.worker.redis_prefix}:`
 
 ## Global Keys
 
-| Key                   | Type    | Description                                                                                                                             |
-| --------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `total_pending_tasks` | Integer | Global sum of pending task queue lengths across all jobs. Used as a metric. Recalculated by scanning all per-job `pending_tasks` lists. |
+| Key                           | Type    | Description                                                                                                |
+| ----------------------------- | ------- | ---------------------------------------------------------------------------------------------------------- |
+| `total_pending_small_cutouts` | Integer | Global count of small cutout descriptors waiting in per-job `pending_small_tasks` lists. Used as a metric. |
+| `total_pending_large_cutouts` | Integer | Global count of large cutout descriptors waiting in per-job `pending_large_tasks` lists. Used as a metric. |
 
 ## Per-Job Keys
 
@@ -16,7 +17,8 @@ Scoped to a single job via `{job_id}`. All keys below are under `jobs:{job_id}:`
 | ---------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `uws`                  | JSON                 | UWS job summary document (phase, job_id, run_id, parameters, timestamps, optional owner_id). Indexed by `cutoutJobsIdx` for search queries on `phase`, `creation_time`, and `owner_id`. |
 | `uws:positions`        | List[Position Tuple] | Serialized position strings for the job. Populated at job creation; consumed in batches via `LRANGE`.                                                                                   |
-| `pending_tasks`        | List[JSON]           | JSON-serialized task kwargs awaiting dispatch to Celery. Tasks are right-pushed (`RPUSH`) and left-popped (`LPOP`) in FIFO order.                                                       |
+| `pending_small_tasks`  | List[JSON]           | JSON-serialized small-cutout task kwargs awaiting dispatch. Tasks are right-pushed (`RPUSH`) and left-popped (`LPOP`) in FIFO order.                                                    |
+| `pending_large_tasks`  | List[JSON]           | JSON-serialized large-cutout task kwargs awaiting dispatch. Same FIFO list semantics as `pending_small_tasks`.                                                                          |
 | `failed_tasks`         | List[JSON]           | JSON-serialized task kwargs for tasks that failed, including an `error_message` field.                                                                                                  |
 | `current_batch_num`    | Integer              | Monotonically increasing counter tracking the current batch number. Incremented via `INCR`.                                                                                             |
 | `queued_task_count`    | Integer              | Number of tasks submitted to the Celery queue but not yet executing. Incremented/decremented as tasks move between states.                                                              |

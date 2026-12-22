@@ -2,6 +2,7 @@ import click
 
 from fornax_cutouts import __version__
 from fornax_cutouts.config import CONFIG
+from fornax_cutouts.constants import VALID_QUEUES
 
 _DEFAULT_LOG_LEVEL = CONFIG.log.level
 _UVICORN_LOG_LEVEL_DEFAULT = str(_DEFAULT_LOG_LEVEL).lower()
@@ -105,8 +106,8 @@ def api(
     "-Q",
     "--queues",
     type=click.STRING,
-    default="cutouts,high_mem",
-    help="Comma-separated list of queues to consume from (e.g. 'cutouts,high_mem'). Defaults to 'cutouts,high_mem'.",
+    default=",".join(VALID_QUEUES),
+    help="Comma-separated list of queues to consume from (e.g. 'cutouts,high_mem'). Defaults to all valid queues.",
 )
 @click.option(
     "--log-level",
@@ -152,7 +153,11 @@ def worker(
         args.append(f"--hostname={name}")
 
     if queues:
-        args.append(f"--queues={queues}")
+        selected_queues = queues.split(",")
+        for queue in selected_queues:
+            if queue.strip().lower() not in VALID_QUEUES:
+                raise click.UsageError(f"Invalid queue: {queue}")
+        args.append(f"--queues={','.join(selected_queues)}")
 
     if pool:
         args.append(f"--pool={pool}")
