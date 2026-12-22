@@ -49,7 +49,7 @@ conf_update = {
     "task_acks_late": True,
     "task_reject_on_worker_lost": True,
     "worker_prefetch_multiplier": CONFIG.worker.prefetch_multiplier,
-    "worker_max_tasks_per_child": CONFIG.worker.max_tasks_per_child,
+    "worker_max_tasks_per_child": CONFIG.worker.max_tasks_per_child if CONFIG.worker.max_tasks_per_child != 0 else None,
 }
 
 if CONFIG.redis.use_ssl:
