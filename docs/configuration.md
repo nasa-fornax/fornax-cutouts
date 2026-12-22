@@ -57,13 +57,15 @@ Nested under `CUTOUTS__REDIS__`.
 
 Nested under `CUTOUTS__WORKER__`.
 
-| Environment Variable                              | Type     | Default          | Description                                                                                                                                                             |
-| ------------------------------------------------- | -------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CUTOUTS__WORKER__REDIS_PREFIX`                   | `string` | `fornax-cutouts` | Prefix for all Redis keys created by the service. Change this to namespace multiple deployments sharing a Redis instance.                                               |
-| `CUTOUTS__WORKER__BATCH_SIZE_PER_WORKER`          | `int`    | `5`              | Number of cutout tasks dispatched per worker per batch, applied separately to the `cutouts` and `large_cutouts` pools. Tuning this affects memory usage and throughput. |
-| `CUTOUTS__WORKER__PREFETCH_MULTIPLIER`            | `int`    | `1`              | Celery prefetch multiplier. Keep at `1` for memory-intensive workloads.                                                                                                 |
-| `CUTOUTS__WORKER__MAX_TASKS_PER_CHILD`            | `int`    | `50`             | Number of tasks a worker process handles before being recycled. Helps prevent memory leaks in long-running workers.                                                     |
-| `CUTOUTS__WORKER__BATCH_WATCHDOG_TIMEOUT_MINUTES` | `int`    | `45`             | Minutes after a batch chord is dispatched before a watchdog task runs to recover stuck or incomplete batches.                                                           |
+| Environment Variable                                 | Type     | Default          | Description                                                                                                                                                             |
+| ---------------------------------------------------- | -------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CUTOUTS__WORKER__REDIS_PREFIX`                      | `string` | `fornax-cutouts` | Prefix for all Redis keys created by the service. Change this to namespace multiple deployments sharing a Redis instance.                                               |
+| `CUTOUTS__WORKER__BATCH_SIZE_PER_WORKER`             | `int`    | `5`              | Number of cutout tasks dispatched per worker per batch, applied separately to the `cutouts` and `large_cutouts` pools. Tuning this affects memory usage and throughput. |
+| `CUTOUTS__WORKER__PREFETCH_MULTIPLIER`               | `int`    | `1`              | Celery prefetch multiplier. Keep at `1` for memory-intensive workloads.                                                                                                 |
+| `CUTOUTS__WORKER__MAX_TASKS_PER_CHILD`               | `int`    | `50`             | Number of tasks a worker process handles before being recycled. Helps prevent memory leaks in long-running workers.                                                     |
+| `CUTOUTS__WORKER__BATCH_WATCHDOG_TIMEOUT_MINUTES`    | `int`    | `45`             | Minutes after a batch chord is dispatched before a watchdog task runs to recover stuck or incomplete batches.                                                           |
+| `CUTOUTS__WORKER__BATCH_CUTOUTS_MAX_RETRIES`         | `int`    | `5`              | Number of times `batch_cutouts` retries when pending work exists but the matching worker pool has no capacity. After this many retries the job fails as transient.      |
+| `CUTOUTS__WORKER__BATCH_CUTOUTS_RETRY_DELAY_SECONDS` | `int`    | `30`             | Seconds to wait before `batch_cutouts` retries after a capacity miss.                                                                                                   |
 
 ---
 

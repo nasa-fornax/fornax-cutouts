@@ -386,11 +386,29 @@ def test_batch_cutouts_retries_when_no_capacity(mock_redis_factory, _mock_worker
 
 @patch("fornax_cutouts.jobs.tasks.cutout_workers_available", return_value=(0, 0))
 @patch("fornax_cutouts.jobs.tasks.redis_client_factory")
+def test_batch_cutouts_retries_until_configured_max(mock_redis_factory, _mock_workers, sync_redis, job_id):
+    mock_redis_factory.return_value = sync_redis
+    job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
+    job.push_pending_tasks([descriptor(job_id, "small.fits")])
+    batch_cutouts.push_request(retries=CONFIG.worker.batch_cutouts_max_retries - 1)
+    try:
+        with pytest.raises(Exception) as exc_info:
+            batch_cutouts.run(job_id=job_id, batch_num=1)
+    finally:
+        batch_cutouts.pop_request()
+
+    assert exc_info.value.__class__.__name__ == "Retry"
+    assert job.get_job_phase() != ExecutionPhase.ERROR
+    assert sync_redis.llen(RedisKeys(job_id).pending_small_tasks) == 1
+
+
+@patch("fornax_cutouts.jobs.tasks.cutout_workers_available", return_value=(0, 0))
+@patch("fornax_cutouts.jobs.tasks.redis_client_factory")
 def test_batch_cutouts_fails_job_after_max_capacity_retries(mock_redis_factory, _mock_workers, sync_redis, job_id):
     mock_redis_factory.return_value = sync_redis
     job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
     job.push_pending_tasks([descriptor(job_id, "small.fits")])
-    batch_cutouts.push_request(retries=3)
+    batch_cutouts.push_request(retries=CONFIG.worker.batch_cutouts_max_retries)
     try:
         batch_cutouts.run(job_id=job_id, batch_num=1)
     finally:

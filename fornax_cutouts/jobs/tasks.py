@@ -351,8 +351,10 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
         )
         return
     except TasksSchedulingDifferedError as exc:
+        retry_delay_seconds = CONFIG.worker.batch_cutouts_retry_delay_seconds
+        max_retries = CONFIG.worker.batch_cutouts_max_retries
         logger.warning(
-            f"Job {job_id} batch {batch_num}: tasks scheduling differed, retrying in 60 seconds: {exc}",
+            f"Job {job_id} batch {batch_num}: tasks scheduling differed, retrying in {retry_delay_seconds} seconds: {exc}",
             extra={
                 "event": "batch_tasks_scheduling_differed",
                 "job_id": job_id,
@@ -362,10 +364,12 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
                 "small_tasks_remaining": exc.small_tasks_remaining,
                 "large_tasks_remaining": exc.large_tasks_remaining,
                 "retries": self.request.retries,
+                "max_retries": max_retries,
+                "retry_delay_seconds": retry_delay_seconds,
             },
         )
-        if self.request.retries >= 3:
-            r.fail_job("Unsufficient capacity to schedule cutouts, please try again later", ErrorType.TRANSIENT)
+        if self.request.retries >= max_retries:
+            r.fail_job("Insufficient capacity to schedule cutouts, please try again later", ErrorType.TRANSIENT)
             logger.error(
                 f"Job {job_id} batch {batch_num}: insufficient capacity to schedule cutouts, please try again later",
                 extra={
@@ -377,10 +381,14 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
                     "small_tasks_remaining": exc.small_tasks_remaining,
                     "large_tasks_remaining": exc.large_tasks_remaining,
                     "retries": self.request.retries,
+                    "max_retries": max_retries,
                 },
             )
         else:
-            self.retry(countdown=60)
+            self.retry(
+                countdown=retry_delay_seconds,
+                max_retries=max_retries,
+            )
         return
 
     prepare_batch_time = time.perf_counter()

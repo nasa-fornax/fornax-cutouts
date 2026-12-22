@@ -3,7 +3,13 @@
 import pytest
 from pydantic import ValidationError
 
-from fornax_cutouts.config import CutoutConfig
+from fornax_cutouts.config import CutoutConfig, WorkerConfig
+
+
+def test_batch_cutouts_retry_defaults():
+    config = WorkerConfig()
+    assert config.batch_cutouts_max_retries == 5
+    assert config.batch_cutouts_retry_delay_seconds == 30
 
 
 def test_soft_time_limit_defaults_to_seventy_five_percent():

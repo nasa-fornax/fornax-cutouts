@@ -43,6 +43,8 @@ class WorkerConfig(BaseModel):
     prefetch_multiplier: int = 1
     max_tasks_per_child: int = 50
     batch_watchdog_timeout_minutes: int = 45
+    batch_cutouts_max_retries: int = 5
+    batch_cutouts_retry_delay_seconds: int = 30
 
 
 class CutoutConfig(BaseModel):

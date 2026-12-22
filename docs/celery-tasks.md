@@ -84,7 +84,7 @@ flowchart LR
 ## Related configuration
 
 - **Large cutouts**: Estimated pixel area above `CUTOUTS__CUTOUT__LARGE_PIXEL_AREA` (default `2000 * 2000`) is routed to `large_cutouts`. Angular sizes that cannot be converted without a plate scale are treated as large.
-- **Batch sizing**: `batch_cutouts` sizes the small and large portions of a batch from `get_pool_size_for_queue("cutouts")`, `get_pool_size_for_queue("large_cutouts")`, and `CONFIG.worker.batch_size_per_worker`. If pending work exists but the matching pool has no capacity, the task retries after 60 seconds and fails the job after three retries.
+- **Batch sizing**: `batch_cutouts` sizes the small and large portions of a batch from `get_pool_size_for_queue("cutouts")`, `get_pool_size_for_queue("large_cutouts")`, and `CONFIG.worker.batch_size_per_worker`. If pending work exists but the matching pool has no capacity, the task retries after `CUTOUTS__WORKER__BATCH_CUTOUTS_RETRY_DELAY_SECONDS` (default `30`) and fails the job after `CUTOUTS__WORKER__BATCH_CUTOUTS_MAX_RETRIES` (default `5`) retries.
 - **Batch watchdog**: After each batch is dispatched, `batch_watchdog` is scheduled with an ETA of `CUTOUTS__WORKER__BATCH_WATCHDOG_TIMEOUT_MINUTES` (default `45`) to recover incomplete batches. Stranded descriptors return to the small or large pending list based on the queue recorded on the batch descriptor.
 - **Queues**: Deployments typically run workers subscribed to `high_mem`, `cutouts`, and `large_cutouts` (or route them as needed) so orchestration, small cutouts, and large cutouts can scale independently.
 
