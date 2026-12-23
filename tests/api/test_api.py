@@ -359,7 +359,10 @@ class TestSync:
 
     def test_single_cutout_large_routes_to_large_queue(self, api, monkeypatch):
         monkeypatch.setattr(CONFIG.cutout, "large_pixel_area", 1)
-        monkeypatch.setattr("fornax_cutouts.jobs.routing.get_pool_size_for_queue", lambda queue: 1)
+        monkeypatch.setattr(
+            "fornax_cutouts.jobs.routing.get_pool_size_for_queue",
+            lambda queue: {"large_cutouts": 1},
+        )
         response = api.client.get(
             "/api/v0/cutouts/sync/single",
             params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},
@@ -371,7 +374,10 @@ class TestSync:
 
     def test_single_cutout_large_falls_back_to_high_mem(self, api, monkeypatch):
         monkeypatch.setattr(CONFIG.cutout, "large_pixel_area", 1)
-        monkeypatch.setattr("fornax_cutouts.jobs.routing.get_pool_size_for_queue", lambda queue: 0)
+        monkeypatch.setattr(
+            "fornax_cutouts.jobs.routing.get_pool_size_for_queue",
+            lambda queue: {"large_cutouts": 0},
+        )
         response = api.client.get(
             "/api/v0/cutouts/sync/single",
             params={"filename": _SYNC_FILENAME, "ra": _SYNC_RA, "dec": _SYNC_DEC, "size": _SYNC_SIZE},

@@ -99,19 +99,28 @@ def test_sync_small_cutout_uses_cutouts_queue(monkeypatch):
 
 def test_sync_large_cutout_uses_large_queue_when_workers_exist(monkeypatch):
     monkeypatch.setattr(CONFIG.cutout, "large_pixel_area", 100)
-    monkeypatch.setattr("fornax_cutouts.jobs.routing.get_pool_size_for_queue", lambda queue: 2)
+    monkeypatch.setattr(
+        "fornax_cutouts.jobs.routing.get_pool_size_for_queue",
+        lambda queue: {LARGE_CUTOUTS_QUEUE: 2},
+    )
     assert sync_cutout_route(SizeSpec(x=20, units="px")) == (LARGE_CUTOUTS_QUEUE, 0)
 
 
 def test_sync_large_cutout_falls_back_to_high_mem(monkeypatch):
     monkeypatch.setattr(CONFIG.cutout, "large_pixel_area", 100)
-    monkeypatch.setattr("fornax_cutouts.jobs.routing.get_pool_size_for_queue", lambda queue: 0)
+    monkeypatch.setattr(
+        "fornax_cutouts.jobs.routing.get_pool_size_for_queue",
+        lambda queue: {LARGE_CUTOUTS_QUEUE: 0},
+    )
     assert sync_cutout_route(SizeSpec(x=20, units="px")) == (HIGH_MEM_QUEUE, 2)
 
 
 def test_sync_color_preview_is_large_if_any_source_is_large(routing_source, monkeypatch):
     monkeypatch.setattr(CONFIG.cutout, "large_pixel_area", 100)
-    monkeypatch.setattr("fornax_cutouts.jobs.routing.get_pool_size_for_queue", lambda queue: 1)
+    monkeypatch.setattr(
+        "fornax_cutouts.jobs.routing.get_pool_size_for_queue",
+        lambda queue: {LARGE_CUTOUTS_QUEUE: 1},
+    )
     queue, priority = sync_cutout_route(
         SizeSpec(x=10, units="s"),
         source_files=["s3://bucket/other.fits", "s3://bucket/routing/file.fits"],
