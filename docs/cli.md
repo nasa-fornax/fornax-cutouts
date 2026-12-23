@@ -71,32 +71,36 @@ The worker connects to Redis (configured via `CUTOUTS__REDIS__*`) and begins con
 
 ### Options
 
-| Option                                                      | Default                    | Description                                                                                                                |
-| ----------------------------------------------------------- | -------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `-n, --name TEXT`                                           | —                          | Unique hostname for this worker instance (e.g. `worker1@hostname`). Useful when running multiple workers on the same host. |
-| `--autoscale MAX,MIN`                                       | —                          | Enable Celery autoscaling. Provide as `MAX,MIN` (e.g. `8,2` to scale between 2 and 8 processes).                           |
-| `-c, --concurrency INTEGER`                                 | —                          | Number of concurrent worker processes or threads. Defaults to the number of CPUs when not set.                             |
-| `-Q, --queues TEXT`                                         | `cutouts,high_mem`         | Comma-separated list of queues to consume from.                                                                            |
-| `--log-level [CRITICAL\|ERROR\|WARNING\|INFO\|DEBUG]`       | from `CUTOUTS__LOG__LEVEL` | Celery log verbosity.                                                                                                      |
-| `--pool [prefork\|gevent\|eventlet\|solo\|threads\|custom]` | `prefork`                  | Celery concurrency model. Use `solo` or `threads` for local development if `prefork` causes errors.                       |
+| Option                                                      | Default                          | Description                                                                                                                |
+| ----------------------------------------------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `-n, --name TEXT`                                           | —                                | Unique hostname for this worker instance (e.g. `worker1@hostname`). Useful when running multiple workers on the same host. |
+| `--autoscale MAX,MIN`                                       | —                                | Enable Celery autoscaling. Provide as `MAX,MIN` (e.g. `8,2` to scale between 2 and 8 processes).                           |
+| `-c, --concurrency INTEGER`                                 | —                                | Number of concurrent worker processes or threads. Defaults to the number of CPUs when not set.                             |
+| `-Q, --queues TEXT`                                         | `cutouts,high_mem,large_cutouts` | Comma-separated list of queues to consume from. Invalid queue names are rejected.                                          |
+| `--log-level [CRITICAL\|ERROR\|WARNING\|INFO\|DEBUG]`       | from `CUTOUTS__LOG__LEVEL`       | Celery log verbosity.                                                                                                      |
+| `--pool [prefork\|gevent\|eventlet\|solo\|threads\|custom]` | `prefork`                        | Celery concurrency model. Use `solo` or `threads` for local development if `prefork` causes errors.                        |
 
 ### Queues
 
-The service uses two queues by default:
+The service uses three queues by default:
 
-| Queue      | Purpose                                                                                                                                |
-| ---------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `cutouts`  | Individual cutout execution tasks (`execute_cutout`). These are CPU/memory-intensive.                                                  |
-| `high_mem` | Job orchestration tasks (`schedule_job`, `batch_cutouts`, `write_results`). These require more memory for file I/O and Parquet writes. |
+| Queue           | Purpose                                                                                                                                                           |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cutouts`       | Small cutout execution tasks (`execute_cutout`, `execute_color_preview`). These are CPU/memory-intensive.                                                         |
+| `large_cutouts` | Large cutout execution tasks, classified by `CUTOUTS__CUTOUT__LARGE_PIXEL_AREA`. Scale this pool separately from small cutouts.                                   |
+| `high_mem`      | Job orchestration tasks (`schedule_job`, `batch_cutouts`, `write_results`). Also used as a fallback for large sync cutouts when no `large_cutouts` workers exist. |
 
 You can run separate worker pools for each queue to control resource allocation:
 
 ```bash
-# High-memory orchestration worker (1 process)
-fornax-cutouts worker -Q high_mem -c 1 -n orchestrator@%h
+# High-memory orchestration worker
+fornax-cutouts worker -Q high_mem -c 2 -n orchestrator@%h
 
-# Cutout execution workers (scaled to CPU count)
+# Small cutout execution workers
 fornax-cutouts worker -Q cutouts -c 8 -n executor@%h
+
+# Large cutout execution workers
+fornax-cutouts worker -Q large_cutouts -c 2 -n large-executor@%h
 ```
 
 ### Examples
@@ -117,6 +121,12 @@ Start with a named worker consuming only the `cutouts` queue:
 
 ```bash
 fornax-cutouts worker -n cutouts-worker@myhost -Q cutouts -c 4
+```
+
+Start a worker for large cutouts only:
+
+```bash
+fornax-cutouts worker -n large-cutouts-worker@myhost -Q large_cutouts -c 2
 ```
 
 ---

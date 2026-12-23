@@ -11,6 +11,7 @@ from fastapi_utils.cbv import cbv
 from fsspec import AbstractFileSystem, filesystem
 
 from fornax_cutouts.config import CONFIG
+from fornax_cutouts.jobs.routing import sync_cutout_route
 from fornax_cutouts.jobs.tasks import enqueue_task, execute_color_preview, execute_cutout
 from fornax_cutouts.models.base import TargetPosition
 from fornax_cutouts.models.cutouts import CutoutResponse
@@ -195,6 +196,7 @@ class CutoutsSyncHandler:
 
         output_dir = f"{CONFIG.storage.prefix}/cutouts/sync/{job_id}"
         task_uid = uuid.uuid4().hex[:12]
+        queue, priority = sync_cutout_route(size=size_spec, source_files=[filename])
 
         async_result = await enqueue_task(
             execute_cutout,
@@ -209,10 +211,11 @@ class CutoutsSyncHandler:
                 "mission": "sync",
             },
             task_id=f"sync-single-{job_id}-{task_uid}",
-            priority=0,
-            expires=CONFIG.redis.timeout,
+            priority=priority,
+            queue=queue,
+            expires=CONFIG.cutout.sync_timeout_seconds,
         )
-        ret = await _wait_for_result(async_result, timeout=CONFIG.redis.timeout)
+        ret = await _wait_for_result(async_result, timeout=CONFIG.cutout.sync_timeout_seconds)
         if ret is None:
             return Response(status_code=status.HTTP_204_NO_CONTENT)
         ret = CutoutResponse.model_validate(ret)
@@ -260,6 +263,7 @@ class CutoutsSyncHandler:
 
         output_dir = f"{CONFIG.storage.prefix}/cutouts/sync/{job_id}"
         task_uid = uuid.uuid4().hex[:12]
+        queue, priority = sync_cutout_route(size=size_spec, source_files=[red, green, blue])
 
         async_result = await enqueue_task(
             execute_color_preview,
@@ -272,10 +276,11 @@ class CutoutsSyncHandler:
                 "output_dir": output_dir,
             },
             task_id=f"sync-color-{job_id}-{task_uid}",
-            priority=0,
-            expires=CONFIG.redis.timeout,
+            priority=priority,
+            queue=queue,
+            expires=CONFIG.cutout.sync_timeout_seconds,
         )
-        ret = await _wait_for_result(async_result, timeout=CONFIG.redis.timeout)
+        ret = await _wait_for_result(async_result, timeout=CONFIG.cutout.sync_timeout_seconds)
         if ret is None:
             return Response(status_code=status.HTTP_204_NO_CONTENT)
         ret = CutoutResponse.model_validate(ret)

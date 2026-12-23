@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
+import pytest
 from vo_models.uws.types import ExecutionPhase
 
 from fornax_cutouts.config import CONFIG
+from fornax_cutouts.constants import CUTOUTS_QUEUE, LARGE_CUTOUTS_QUEUE
 from fornax_cutouts.jobs.redis import (
+    TOTAL_PENDING_LARGE_CUTOUTS_KEY,
+    TOTAL_PENDING_SMALL_CUTOUTS_KEY,
     AsyncRedisCutoutJob,
     RedisKeys,
     SyncRedisCutoutJob,
@@ -16,6 +20,7 @@ from fornax_cutouts.jobs.redis import (
     _filter_uws_jobs_by_owner_id,
     _filter_uws_jobs_by_phase,
 )
+from fornax_cutouts.utils.exceptions import NoTasksRemainingInJobError, TasksSchedulingDifferedError
 from tests.jobs.helpers import descriptor
 
 _JOB_ID = "abcd1234"
@@ -158,13 +163,13 @@ class TestSyncRedisCutoutJobTTL:
         job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
         keys = RedisKeys(job_id)
         job.push_pending_tasks([{"job_id": job_id, "source_file": "x.fits"}])
-        assert 0 < sync_redis.ttl(keys.pending_tasks) <= CONFIG.async_ttl
+        assert 0 < sync_redis.ttl(keys.pending_small_tasks) <= CONFIG.async_ttl
 
     def test_batch_keys_ttl(self, sync_redis, job_id):
         job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
         keys = RedisKeys(job_id)
-        sync_redis.rpush(keys.pending_tasks, json.dumps({"job_id": job_id, "source_file": "x.fits"}))
-        job.prepare_batch(1, 1)
+        sync_redis.rpush(keys.pending_small_tasks, json.dumps({"job_id": job_id, "source_file": "x.fits"}))
+        job.prepare_batch(1, 1, 0)
         for key in (keys.batch_outstanding(1), keys.batch_descriptors(1)):
             assert 0 < sync_redis.ttl(key) <= CONFIG.async_ttl
 
@@ -172,7 +177,7 @@ class TestSyncRedisCutoutJobTTL:
 def _prepare_batch(sync_redis, job_id: str, num_tasks: int) -> SyncRedisCutoutJob:
     job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
     job.push_pending_tasks([descriptor(job_id, f"{chr(ord('a') + i)}.fits") for i in range(num_tasks)])
-    job.prepare_batch(1, num_tasks)
+    job.prepare_batch(1, num_tasks, 0)
     return job
 
 
@@ -216,3 +221,65 @@ class TestSyncRedisCutoutJobTaskOperations:
         failed = json.loads(sync_redis.lrange(keys.failed_tasks, 0, -1)[0])
         assert failed["source_file"] == "a.fits"
         assert failed["error_message"] == "cutout failed"
+
+
+class TestSyncRedisCutoutJobPendingQueues:
+    def test_push_pending_tasks_splits_small_and_large_lists(self, sync_redis, job_id):
+        job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
+        keys = RedisKeys(job_id)
+        small = [descriptor(job_id, "small.fits")]
+        large = [descriptor(job_id, "large.fits")]
+
+        job.push_pending_tasks(small, large)
+
+        assert [json.loads(raw)["source_file"] for raw in sync_redis.lrange(keys.pending_small_tasks, 0, -1)] == [
+            "small.fits"
+        ]
+        assert [json.loads(raw)["source_file"] for raw in sync_redis.lrange(keys.pending_large_tasks, 0, -1)] == [
+            "large.fits"
+        ]
+        assert int(sync_redis.get(TOTAL_PENDING_SMALL_CUTOUTS_KEY)) == 1
+        assert int(sync_redis.get(TOTAL_PENDING_LARGE_CUTOUTS_KEY)) == 1
+        assert 0 < sync_redis.ttl(keys.pending_large_tasks) <= CONFIG.async_ttl
+
+    def test_prepare_batch_pops_both_queues_and_tags_descriptors(self, sync_redis, job_id):
+        job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
+        job.push_pending_tasks([descriptor(job_id, "small.fits")], [descriptor(job_id, "large.fits")])
+
+        small_batch, large_batch = job.prepare_batch(1, 1, 1)
+
+        assert [task["source_file"] for task in small_batch] == ["small.fits"]
+        assert [task["source_file"] for task in large_batch] == ["large.fits"]
+        assert small_batch[0]["queue"] == CUTOUTS_QUEUE
+        assert large_batch[0]["queue"] == LARGE_CUTOUTS_QUEUE
+        assert job.get_job_result_status()["pending_jobs"] == 0
+        assert job.get_job_result_status()["queued_jobs"] == 2
+
+    def test_prepare_batch_raises_when_no_tasks_remain(self, sync_redis, job_id):
+        job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
+        with pytest.raises(NoTasksRemainingInJobError):
+            job.prepare_batch(1, 1, 1)
+
+    def test_prepare_batch_defers_when_large_queue_has_no_capacity(self, sync_redis, job_id):
+        job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
+        job.push_pending_tasks(all_large_task_kwargs=[descriptor(job_id, "large.fits")])
+
+        with pytest.raises(TasksSchedulingDifferedError) as exc_info:
+            job.prepare_batch(1, 1, 0)
+
+        assert exc_info.value.small_tasks_remaining == 0
+        assert exc_info.value.large_tasks_remaining == 1
+        assert sync_redis.llen(RedisKeys(job_id).pending_large_tasks) == 1
+
+    def test_fail_job_clears_pending_queues_and_metrics(self, sync_redis, job_id):
+        job = SyncRedisCutoutJob(redis_client=sync_redis, job_id=job_id)
+        keys = RedisKeys(job_id)
+        job.push_pending_tasks([descriptor(job_id, "small.fits")], [descriptor(job_id, "large.fits")])
+
+        job.fail_job("capacity exhausted")
+
+        assert sync_redis.llen(keys.pending_small_tasks) == 0
+        assert sync_redis.llen(keys.pending_large_tasks) == 0
+        assert int(sync_redis.get(TOTAL_PENDING_SMALL_CUTOUTS_KEY) or 0) == 0
+        assert int(sync_redis.get(TOTAL_PENDING_LARGE_CUTOUTS_KEY) or 0) == 0
+        assert job.get_job_result_status()["pending_jobs"] == 0

@@ -49,7 +49,7 @@ conf_update = {
     "task_acks_late": True,
     "task_reject_on_worker_lost": True,
     "worker_prefetch_multiplier": CONFIG.worker.prefetch_multiplier,
-    "worker_max_tasks_per_child": CONFIG.worker.max_tasks_per_child,
+    "worker_max_tasks_per_child": CONFIG.worker.max_tasks_per_child if CONFIG.worker.max_tasks_per_child != 0 else None,
 }
 
 if CONFIG.redis.use_ssl:
@@ -109,19 +109,23 @@ def teardown_worker_process(**kwargs):
     logger.debug("Redis client teardown complete")
 
 
-def get_pool_size_for_queue(queue_name: str) -> int:
+def get_pool_size_for_queue(queue_name: str | list[str]) -> dict[str, int]:
+    if not isinstance(queue_name, list):
+        queue_name = [queue_name]
+
     inspector = celery_app.control.inspect()
     active_queues = inspector.active_queues()
     stats = inspector.stats()
+    totals = dict.fromkeys(queue_name, 0)
 
     if not active_queues or not stats:
-        return 0
+        return totals
 
-    total = 0
     for node_name, queues in active_queues.items():
-        queue_names = [q["name"] for q in queues]
-        if queue_name in queue_names and node_name in stats:
-            pool_size = stats[node_name].get("pool", {}).get("max-concurrency", 0)
-            total += pool_size
+        found_queue_names = [q["name"] for q in queues]
+        for queue in queue_name:
+            if queue in found_queue_names and node_name in stats:
+                pool_size = stats[node_name].get("pool", {}).get("max-concurrency", 0)
+                totals[queue] += pool_size
 
-    return total
+    return totals

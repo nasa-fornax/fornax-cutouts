@@ -3,7 +3,7 @@
 import pytest
 from astropy import units as u
 
-from fornax_cutouts.utils.units import SizeSpec, size_spec_to_pixels, to_pixels
+from fornax_cutouts.utils.units import SizeSpec, size_spec_to_pixel_area, size_spec_to_pixels, to_pixels
 
 
 class TestSizeSpec:
@@ -43,6 +43,13 @@ class TestToPixels:
         with pytest.raises(ValueError):
             to_pixels(1, "parsec", plate_scale_arcsec=1.0)
 
+    def test_px_does_not_require_plate_scale(self):
+        assert to_pixels(42, "px") == 42
+
+    def test_angular_without_plate_scale_raises(self):
+        with pytest.raises(ValueError, match="Plate scale must be positive"):
+            to_pixels(60, "s")
+
 
 class TestSizeSpecToPixels:
     def test_square_spec_resolves_both_axes(self):
@@ -56,3 +63,18 @@ class TestSizeSpecToPixels:
     def test_px_spec_ignores_plate_scale(self):
         spec = SizeSpec(x=100, y=50, units="px")
         assert size_spec_to_pixels(spec, plate_scale_arcsec=99.9) == (100, 50)
+
+    def test_dict_spec_is_accepted(self):
+        assert size_spec_to_pixels({"x": 100, "y": 50, "units": "px"}) == (100, 50)
+
+
+class TestSizeSpecToPixelArea:
+    def test_pixel_area(self):
+        assert size_spec_to_pixel_area(SizeSpec(x=100, y=50, units="px")) == 5000
+
+    def test_angular_area_uses_plate_scale(self):
+        spec = SizeSpec(x=60, y=30, units="s")
+        assert size_spec_to_pixel_area(spec, plate_scale_arcsec=0.5) == 120 * 60
+
+    def test_angular_without_plate_scale_returns_none(self):
+        assert size_spec_to_pixel_area(SizeSpec(x=60, units="s")) is None

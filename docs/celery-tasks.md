@@ -11,19 +11,19 @@ When a client `POST`s to `/async`, the API creates a UWS job in Redis and immedi
 
 ## Tasks and queues
 
-| Task             | Celery queue | Role                                                                                                                                                                                                                                  |
-| ---------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schedule_job`   | `high_mem`   | Load job parameters from Redis, validate mission params, resolve sky positions to source files, push one **descriptor** per cutout into a Redis pending list, set UWS phase to `EXECUTING`, then start the first `batch_cutouts` run. |
-| `batch_cutouts`  | `high_mem`   | Pop up to one batch of descriptors (size scales with `cutouts` worker pool and `batch_size_per_worker`), build a **chord** of `execute_cutout` signatures, and attach `write_results` as the chord callback.                          |
-| `execute_cutout` | `cutouts`    | Run `generate_cutout` (astrocut + upload to storage), update Redis counters, return a `CutoutResponse` (or `None` for empty cutouts or recorded async failures; sync failures re-raise). |
-| `write_results`  | `high_mem`   | Receive the chord result list, append successful cutouts to Parquet via `CutoutResults`, then either mark the job **completed** or enqueue the next `batch_cutouts` if descriptors remain.                                            |
+| Task             | Celery queue                | Role                                                                                                                                                                                                                                                   |
+| ---------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `schedule_job`   | `high_mem`                  | Load job parameters from Redis, validate mission params, resolve sky positions to source files, push one **descriptor** per cutout onto the small or large Redis pending list, set UWS phase to `EXECUTING`, then start the first `batch_cutouts` run. |
+| `batch_cutouts`  | `high_mem`                  | Pop up to one batch of small and large descriptors (each size scales with that queue's worker pool and `batch_size_per_worker`) and dispatch `execute_cutout` tasks onto `cutouts` or `large_cutouts`.                                                 |
+| `execute_cutout` | `cutouts` / `large_cutouts` | Run `generate_cutout` (astrocut + upload to storage), update Redis counters, return a `CutoutResponse` (or `None` for empty cutouts or recorded async failures; sync failures re-raise).                                                               |
+| `write_results`  | `high_mem`                  | Collect batch results, append successful cutouts to Parquet via `CutoutResults`, then either mark the job **completed** or enqueue the next `batch_cutouts` if descriptors remain.                                                                     |
 
 ---
 
 ## What happens on job submission
 
 1. **API** (`async_uws.post_job`) stores the given parameters and enqueues `schedule_job` to start the new UWS job. Setting the UWS job phase as `PENDING`.
-2. **`schedule_job`** sets the UWS job phase as `QUEUED` then it will walks positions, resolving source image filenames through the source registry, validates the requested parameters, and then pushes job descriptors (source path, target, size, output paths, mission metadata) onto Redis for cutout work to begin. It then sets the UWS job phase as `EXECUTING`.
+2. **`schedule_job`** sets the UWS job phase as `QUEUED` then it will walks positions, resolving source image filenames through the source registry, validates the requested parameters, and then pushes job descriptors (source path, target, size, output paths, mission metadata) onto the small or large Redis pending list. A cutout is large when its estimated pixel area exceeds `CUTOUTS__CUTOUT__LARGE_PIXEL_AREA`. It then sets the UWS job phase as `EXECUTING`.
 3. **`batch_cutouts`** pops a batch, increments batch number, and creates all `execute_cutout` tasks in that batch to run in parallel (subject to worker concurrency).
 4. **`write_results`** will gather all results from the parallel `execute_cutout` tasks and write it to a parquet file within the job folder in storage for immediate retrieval by the user via the results endpoint. If pending descriptors remain, it schedules another **`batch_cutouts`** with the next batch id, going back to step 3; otherwise it sets UWS job phase as `COMPLETED`.
 
@@ -44,7 +44,7 @@ flowchart TB
     POST["POST /async"]
     SJ["schedule_job"]
     BC["batch_cutouts"]
-    EC["execute_cutout (parallel)"]
+    EC["execute_cutout (cutouts / large_cutouts)"]
     WR["write_results"]
     DONE["UWS Job Complete"]
 
@@ -83,8 +83,9 @@ flowchart LR
 
 ## Related configuration
 
-- **Batch sizing**: `batch_cutouts` uses `get_pool_size_for_queue("cutouts")` and `CONFIG.worker.batch_size_per_worker` to size each batch.
-- **Batch watchdog**: After each batch chord is queued, `batch_watchdog` is scheduled with an ETA of `CUTOUTS__WORKER__BATCH_WATCHDOG_TIMEOUT_MINUTES` (default `45`) to recover incomplete batches.
-- **Queues**: Deployments typically run workers subscribed to both `high_mem` and `cutouts` (or route them as needed) so orchestration and CPU/I/O cutouts can scale independently.
+- **Large cutouts**: Estimated pixel area above `CUTOUTS__CUTOUT__LARGE_PIXEL_AREA` (default `2000 * 2000`) is routed to `large_cutouts`. Angular sizes that cannot be converted without a plate scale are treated as large.
+- **Batch sizing**: `batch_cutouts` sizes the small and large portions of a batch from `get_pool_size_for_queue("cutouts")`, `get_pool_size_for_queue("large_cutouts")`, and `CONFIG.worker.batch_size_per_worker`. If pending work exists but the matching pool has no capacity, the task retries after `CUTOUTS__WORKER__BATCH_CUTOUTS_RETRY_DELAY_SECONDS` (default `30`) and fails the job after `CUTOUTS__WORKER__BATCH_CUTOUTS_MAX_RETRIES` (default `5`) retries.
+- **Batch watchdog**: After each batch is dispatched, `batch_watchdog` is scheduled with an ETA of `CUTOUTS__WORKER__BATCH_WATCHDOG_TIMEOUT_MINUTES` (default `45`) to recover incomplete batches. Stranded descriptors return to the small or large pending list based on the queue recorded on the batch descriptor.
+- **Queues**: Deployments typically run workers subscribed to `high_mem`, `cutouts`, and `large_cutouts` (or route them as needed) so orchestration, small cutouts, and large cutouts can scale independently.
 
 See [Configuration](configuration.md) for worker-related environment variables and [Getting Started](getting-started.md) for running the API and workers locally.

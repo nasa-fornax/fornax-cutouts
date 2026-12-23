@@ -41,6 +41,16 @@ class NoTasksRemainingInJobError(Exception):
         super().__init__(f"No cutout tasks remaining in {job_id}")
 
 
+class TasksSchedulingDifferedError(Exception):
+    def __init__(self, job_id: str, small_tasks_remaining: int, large_tasks_remaining: int):
+        self.job_id = job_id
+        self.small_tasks_remaining = small_tasks_remaining
+        self.large_tasks_remaining = large_tasks_remaining
+        super().__init__(
+            f"Tasks scheduling differed for {job_id}: {small_tasks_remaining} small tasks and {large_tasks_remaining} large tasks remaining"
+        )
+
+
 class UnsupportedParameterError(ValueError):
     """A mission source cannot serve a request parameter or parameter value.
 

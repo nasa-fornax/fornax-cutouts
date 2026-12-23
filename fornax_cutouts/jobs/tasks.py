@@ -18,20 +18,31 @@ from fsspec import AbstractFileSystem, filesystem
 from vo_models.uws.types import ErrorType
 from vo_models.voresource.types import UTCTimestamp
 
-from fornax_cutouts.app.celery_app import celery_app, get_pool_size_for_queue, logger, redis_client_factory
+from fornax_cutouts.app.celery_app import celery_app, logger, redis_client_factory
 from fornax_cutouts.auth import auth_registry
 from fornax_cutouts.auth.limits import CutoutLimiter
 from fornax_cutouts.config import CONFIG
-from fornax_cutouts.constants import S3FS_BLOCK_SIZE_BYTES
+from fornax_cutouts.constants import (
+    ASDF_SUFFIXES,
+    CUTOUTS_QUEUE,
+    FITS_SUFFIXES,
+    HIGH_MEM_QUEUE,
+    LARGE_CUTOUTS_QUEUE,
+    PLACEHOLDER_MISSIONS,
+    S3FS_BLOCK_SIZE_BYTES,
+    SYNC_MISSIONS,
+)
 from fornax_cutouts.jobs.redis import SyncRedisCutoutJob
 from fornax_cutouts.jobs.results import CutoutResults
+from fornax_cutouts.jobs.routing import cutout_workers_available, is_large_cutout, resolve_mission
 from fornax_cutouts.models.base import TargetPosition
-from fornax_cutouts.models.cutouts import CutoutResponse
+from fornax_cutouts.models.cutouts import CutoutResponse, FilenameLookupResponse
 from fornax_cutouts.sources import cutout_registry
 from fornax_cutouts.utils.exceptions import (
     CutoutLimitExceededError,
     NoTasksRemainingInJobError,
     SourceFileResolutionException,
+    TasksSchedulingDifferedError,
     UnsupportedParameterError,
 )
 from fornax_cutouts.utils.target_resolver import resolve_positions
@@ -46,11 +57,6 @@ WRITE_RESULTS_TASK_ID_TEMPLATE = "write_results-{job_id}-{batch_num}"
 BATCH_WATCHDOG_TASK_ID_TEMPLATE = "batch_watchdog-{job_id}-{batch_num}"
 EXECUTE_CUTOUT_TASK_ID_TEMPLATE = "execute_cutout-{job_id}-{batch_num}-{increment_id}"
 
-FITS_SUFFIXES = (".fit", ".fits", ".fts", ".fits.gz", ".fits.fz")
-ASDF_SUFFIXES = (".asdf",)
-SYNC_MISSIONS = ("sync", "sync_cutout")
-_PLACEHOLDER_MISSIONS = frozenset(("", *SYNC_MISSIONS))
-
 
 async def enqueue_task(task: Task | Callable[..., Any], **options: Any) -> AsyncResult:
     """Enqueue a Celery task asynchronously in a thread.
@@ -62,21 +68,9 @@ async def enqueue_task(task: Task | Callable[..., Any], **options: Any) -> Async
     return await asyncio.to_thread(cast(Task, task).apply_async, **options)
 
 
-def _resolve_mission(source_file: str, mission: str = "", default: str = "sync") -> str:
-    """Resolve the mission for a given source file.
-
-    If mission is already known, return it.
-    Otherwise, resolve the mission using the cutout registry.
-    If the mission cannot be resolved, return the default.
-    """
-    if mission not in _PLACEHOLDER_MISSIONS:
-        return mission
-    return cutout_registry.infer_mission(source_file) or default
-
-
 def _resolve_source_file(source_file: str, mission: str) -> str:
     """Ask the mission source for the path/URL the worker should open."""
-    if mission in _PLACEHOLDER_MISSIONS:
+    if mission in PLACEHOLDER_MISSIONS:
         return source_file
     try:
         return cutout_registry.get_mission(mission).resolve_source_file(source_file)
@@ -89,7 +83,7 @@ def _resolve_source_file(source_file: str, mission: str) -> str:
     ignore_result=True,
     soft_time_limit=30 * 60,
     time_limit=35 * 60,
-    queue="high_mem",
+    queue=HIGH_MEM_QUEUE,
 )
 def schedule_job(
     self: Task,
@@ -167,7 +161,7 @@ def schedule_job(
         resolved_positions, _ = resolve_positions(positions)
 
         # A mission that rejects its parameters is droppedand the rest of the job continues.
-        target_fnames = []
+        target_fnames: list[FilenameLookupResponse] = []
         for mission in list(valid_mission_params):
             try:
                 target_fnames.extend(
@@ -190,7 +184,8 @@ def schedule_job(
                     },
                 )
 
-        descriptors = []
+        small_descriptors = []
+        large_descriptors = []
         for target_fname in target_fnames:
             cutout_size = SizeSpec(x=target_fname.size) if target_fname.size else size
             for filename_obj in target_fname.filenames:
@@ -205,13 +200,16 @@ def schedule_job(
                     "mission": target_fname.mission,
                     "metadata": filename_obj.metadata,
                 }
-                descriptors.append(descriptor)
+                if is_large_cutout(descriptor["size"], mission=descriptor["mission"]):
+                    large_descriptors.append(descriptor)
+                else:
+                    small_descriptors.append(descriptor)
                 mission_cutout_counts[target_fname.mission] += 1
 
-        if descriptors:
-            r.push_pending_tasks(descriptors)
-            total_jobs += len(descriptors)
-        del target_fnames, descriptors, resolved_positions
+        if small_descriptors or large_descriptors:
+            r.push_pending_tasks(small_descriptors, large_descriptors)
+            total_jobs += len(small_descriptors) + len(large_descriptors)
+        del target_fnames, small_descriptors, large_descriptors, resolved_positions
 
     # No matching source files found; complete the job immediately.
     if total_jobs == 0:
@@ -253,7 +251,6 @@ def schedule_job(
     # Update the job and and reconcile the cutout limit.
     push_pending_tasks_time = time.perf_counter()
     r.set_total_task_count(total_jobs)
-    r.increment_total_pending_tasks(total_jobs)
     try:
         limiter.reconcile(
             identity=cutout_limit_identity,
@@ -324,7 +321,7 @@ def schedule_job(
     ignore_result=True,
     soft_time_limit=30 * 60,
     time_limit=35 * 60,
-    queue="high_mem",
+    queue=HIGH_MEM_QUEUE,
 )
 def batch_cutouts(self: Task, job_id: str, batch_num: int):
     """
@@ -335,11 +332,14 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
     r = SyncRedisCutoutJob(redis_client=redis_client_factory(), job_id=job_id)
     owner_id = r.get_job_owner_id()
 
-    pool_size = max(1, get_pool_size_for_queue("cutouts"))
-    batch_size = pool_size * CONFIG.worker.batch_size_per_worker
+    small_pool_size, large_pool_size = cutout_workers_available()
+
+    small_batch_size = small_pool_size * CONFIG.worker.batch_size_per_worker
+    large_batch_size = large_pool_size * CONFIG.worker.batch_size_per_worker
 
     try:
-        batch_tasks = r.prepare_batch(batch_num, batch_size)
+        small_batch_tasks, large_batch_tasks = r.prepare_batch(batch_num, small_batch_size, large_batch_size)
+        all_batch_tasks = small_batch_tasks + large_batch_tasks
     except NoTasksRemainingInJobError:
         logger.info(
             f"Job {job_id} completed: no tasks remaining",
@@ -350,6 +350,46 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
             },
         )
         return
+    except TasksSchedulingDifferedError as exc:
+        retry_delay_seconds = CONFIG.worker.batch_cutouts_retry_delay_seconds
+        max_retries = CONFIG.worker.batch_cutouts_max_retries
+        if self.request.retries >= max_retries:
+            r.fail_job("Insufficient capacity to schedule cutouts, please try again later", ErrorType.TRANSIENT)
+            logger.error(
+                f"Job {job_id} batch {batch_num}: insufficient capacity to schedule cutouts, please try again later",
+                extra={
+                    "event": "batch_tasks_scheduling_differed_max_retries",
+                    "job_id": job_id,
+                    "owner_id": owner_id,
+                    "small_pool_size": small_pool_size,
+                    "large_pool_size": large_pool_size,
+                    "small_tasks_remaining": exc.small_tasks_remaining,
+                    "large_tasks_remaining": exc.large_tasks_remaining,
+                    "retries": self.request.retries,
+                    "max_retries": max_retries,
+                },
+            )
+        else:
+            logger.warning(
+                f"Job {job_id} batch {batch_num}: tasks scheduling differed, retrying in {retry_delay_seconds} seconds: {exc}",
+                extra={
+                    "event": "batch_tasks_scheduling_differed",
+                    "job_id": job_id,
+                    "owner_id": owner_id,
+                    "small_pool_size": small_pool_size,
+                    "large_pool_size": large_pool_size,
+                    "small_tasks_remaining": exc.small_tasks_remaining,
+                    "large_tasks_remaining": exc.large_tasks_remaining,
+                    "retries": self.request.retries,
+                    "max_retries": max_retries,
+                    "retry_delay_seconds": retry_delay_seconds,
+                },
+            )
+            self.retry(
+                countdown=retry_delay_seconds,
+                max_retries=max_retries,
+            )
+        return
 
     prepare_batch_time = time.perf_counter()
 
@@ -358,13 +398,13 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
         kwargs={
             "job_id": job_id,
             "batch_num": batch_num,
-            "expected_count": len(batch_tasks),
+            "expected_count": len(all_batch_tasks),
         },
         eta=eta,
         task_id=BATCH_WATCHDOG_TASK_ID_TEMPLATE.format(job_id=job_id, batch_num=batch_num),
     )
 
-    for increment_id, desc in enumerate(batch_tasks):
+    for increment_id, desc in enumerate(all_batch_tasks):
         target = TargetPosition(ra=desc["target"][0], dec=desc["target"][1])
         execute_cutout.apply_async(
             kwargs={
@@ -385,20 +425,21 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
                 job_id=job_id, batch_num=batch_num, increment_id=increment_id
             ),
             priority=2,
+            queue=desc.get("queue", CUTOUTS_QUEUE),
         )
 
     dispatch_time = time.perf_counter()
 
     logger.info(
-        f"Job {job_id} batch {batch_num}: dispatched {len(batch_tasks)} cutout(s)",
+        f"Job {job_id} batch {batch_num}: dispatched {len(all_batch_tasks)} cutout(s)",
         extra={
             "event": "batch_dispatched",
             "job_id": job_id,
             "owner_id": owner_id,
             "batch_num": batch_num,
-            "pool_size": pool_size,
-            "batch_size": batch_size,
-            "num_cutouts": len(batch_tasks),
+            "num_cutouts": len(all_batch_tasks),
+            "num_small_cutouts": len(small_batch_tasks),
+            "num_large_cutouts": len(large_batch_tasks),
             "total_s": round(dispatch_time - start_time, 4),
         },
     )
@@ -421,7 +462,7 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
 @celery_app.task(
     bind=True,
     ignore_result=True,
-    queue="high_mem",
+    queue=HIGH_MEM_QUEUE,
 )
 def batch_watchdog(self: Task, job_id: str, batch_num: int, expected_count: int):
     """Recover a stalled batch by requeueing stranded descriptors."""
@@ -444,10 +485,16 @@ def batch_watchdog(self: Task, job_id: str, batch_num: int, expected_count: int)
     )
 
     descriptors = r.get_batch_descriptors(batch_num)
-    stranded: list[dict] = []
+    stranded_small: list[dict] = []
+    stranded_large: list[dict] = []
     for i in range(expected_count):
         if not r.batch_result_hexists(batch_num, i):
-            stranded.append(descriptors[i])
+            queue = descriptors[i].get("queue", CUTOUTS_QUEUE)
+            if queue == LARGE_CUTOUTS_QUEUE:
+                stranded_large.append(descriptors[i])
+            else:
+                stranded_small.append(descriptors[i])
+
             celery_app.control.revoke(
                 EXECUTE_CUTOUT_TASK_ID_TEMPLATE.format(
                     job_id=job_id,
@@ -461,9 +508,8 @@ def batch_watchdog(self: Task, job_id: str, batch_num: int, expected_count: int)
             else:
                 r.decrement_queued_task_count()
 
-    if stranded:
-        r.push_pending_tasks(stranded)
-        r.increment_total_pending_tasks(len(stranded))
+    if stranded_small or stranded_large:
+        r.push_pending_tasks(stranded_small, stranded_large)
 
     r.reset_batch_outstanding(batch_num)
     write_results.apply_async(
@@ -474,7 +520,7 @@ def batch_watchdog(self: Task, job_id: str, batch_num: int, expected_count: int)
 
 @celery_app.task(
     bind=True,
-    queue="high_mem",
+    queue=HIGH_MEM_QUEUE,
 )
 def write_results(self: Task, job_id: str, batch_num: int):
     """
@@ -857,7 +903,7 @@ def generate_cutout(
             Defaults to True.
     """
     metadata = metadata or {}
-    mission = _resolve_mission(source_file, mission)
+    mission = resolve_mission(source_file, mission, default="sync")
     start_time = time.perf_counter()
 
     cutout_path = urlparse(source_file).path
@@ -1009,7 +1055,7 @@ def generate_color_preview(
     """
     Generate a color preview of a cutout
     """
-    mission = _resolve_mission(red, default="color_preview")
+    mission = resolve_mission(red, default="color_preview")
     cutout_path = urlparse(red).path
     cutout_file = Path(cutout_path).name
     cutout_stem = get_cutout_stem(cutout_file, ASDF_SUFFIXES + FITS_SUFFIXES)
@@ -1107,7 +1153,9 @@ def generate_color_preview(
 @celery_app.task(
     bind=True,
     pydantic=True,
-    queue="cutouts",
+    queue=CUTOUTS_QUEUE,
+    time_limit=CONFIG.cutout.time_limit_seconds,
+    soft_time_limit=CONFIG.cutout.soft_time_limit_seconds,
 )
 def execute_color_preview(
     self: Task,
@@ -1145,7 +1193,9 @@ def execute_color_preview(
 @celery_app.task(
     bind=True,
     pydantic=True,
-    queue="cutouts",
+    queue=CUTOUTS_QUEUE,
+    time_limit=CONFIG.cutout.time_limit_seconds,
+    soft_time_limit=CONFIG.cutout.soft_time_limit_seconds,
 )
 def execute_cutout(
     self: Task,
@@ -1190,7 +1240,7 @@ def execute_cutout(
     task_kwargs["size"] = size.model_dump()
     metadata = metadata or {}
     is_async = batch_num > 0
-    mission = _resolve_mission(source_file, mission)
+    mission = resolve_mission(source_file, mission, default="sync")
     if isinstance(target, list):
         target = TargetPosition(ra=target[0], dec=target[1])
 
