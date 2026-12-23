@@ -69,7 +69,8 @@ def count_small_and_large(descriptors: list[dict]) -> tuple[int, int]:
 
 
 def cutout_workers_available() -> tuple[int, int]:
-    return get_pool_size_for_queue(CUTOUTS_QUEUE), get_pool_size_for_queue(LARGE_CUTOUTS_QUEUE)
+    totals = get_pool_size_for_queue([CUTOUTS_QUEUE, LARGE_CUTOUTS_QUEUE])
+    return totals[CUTOUTS_QUEUE], totals[LARGE_CUTOUTS_QUEUE]
 
 
 def async_cutout_queue(size: SizeSpec | dict, mission: str = "", source_file: str = "") -> str:
@@ -89,7 +90,7 @@ def sync_cutout_route(
         large = any(is_large_cutout(size, mission=mission, source_file=source_file) for source_file in files)
         if not large:
             return CUTOUTS_QUEUE, SYNC_PRIORITY
-        if get_pool_size_for_queue(LARGE_CUTOUTS_QUEUE) > 0:
+        if get_pool_size_for_queue(LARGE_CUTOUTS_QUEUE)[LARGE_CUTOUTS_QUEUE] > 0:
             return LARGE_CUTOUTS_QUEUE, SYNC_PRIORITY
     except ValueError:
         pass

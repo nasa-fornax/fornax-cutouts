@@ -353,21 +353,6 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
     except TasksSchedulingDifferedError as exc:
         retry_delay_seconds = CONFIG.worker.batch_cutouts_retry_delay_seconds
         max_retries = CONFIG.worker.batch_cutouts_max_retries
-        logger.warning(
-            f"Job {job_id} batch {batch_num}: tasks scheduling differed, retrying in {retry_delay_seconds} seconds: {exc}",
-            extra={
-                "event": "batch_tasks_scheduling_differed",
-                "job_id": job_id,
-                "owner_id": owner_id,
-                "small_pool_size": small_pool_size,
-                "large_pool_size": large_pool_size,
-                "small_tasks_remaining": exc.small_tasks_remaining,
-                "large_tasks_remaining": exc.large_tasks_remaining,
-                "retries": self.request.retries,
-                "max_retries": max_retries,
-                "retry_delay_seconds": retry_delay_seconds,
-            },
-        )
         if self.request.retries >= max_retries:
             r.fail_job("Insufficient capacity to schedule cutouts, please try again later", ErrorType.TRANSIENT)
             logger.error(
@@ -385,6 +370,21 @@ def batch_cutouts(self: Task, job_id: str, batch_num: int):
                 },
             )
         else:
+            logger.warning(
+                f"Job {job_id} batch {batch_num}: tasks scheduling differed, retrying in {retry_delay_seconds} seconds: {exc}",
+                extra={
+                    "event": "batch_tasks_scheduling_differed",
+                    "job_id": job_id,
+                    "owner_id": owner_id,
+                    "small_pool_size": small_pool_size,
+                    "large_pool_size": large_pool_size,
+                    "small_tasks_remaining": exc.small_tasks_remaining,
+                    "large_tasks_remaining": exc.large_tasks_remaining,
+                    "retries": self.request.retries,
+                    "max_retries": max_retries,
+                    "retry_delay_seconds": retry_delay_seconds,
+                },
+            )
             self.retry(
                 countdown=retry_delay_seconds,
                 max_retries=max_retries,
